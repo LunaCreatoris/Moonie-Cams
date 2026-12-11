@@ -1,9 +1,9 @@
 # Release: on a vX.Y.Z tag whose commit is on main and whose version is app.py's VERSION, run the gate, then
-# publish every image of app.py's PUBLISHED_IMAGES (`just images`) to GitHub's registry, each built on one native
-# runner per platform (linux/amd64, linux/arm64), and open the GitHub release.
-# A published tag is never pushed again: the release fails when the tool image's tag (the release's own) is already
-# published, and skips a component whose own tag is (go2rtc, proxy, sentinel and webhook carry their own versions,
-# bumped whenever their folder changes). `latest` follows each image's last published tag.
+# publish the image of app.py's PUBLISHED_IMAGES (`just images`: ghcr.io/lunacreatoris/moonie-cams, every role in
+# one image) to GitHub's registry, built on one native runner per platform (linux/amd64, linux/arm64), and open the
+# GitHub release.
+# A published tag is never pushed again: the image is tagged with the release, and the release fails when that tag
+# is already published. `latest` follows the last published tag.
 # GITHUB_TOKEN is the only credential; each job gets only the permissions it uses.
 name: release
 
@@ -57,29 +57,22 @@ jobs:
           own=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' app.py)
           [ "$own" = "$version" ] || { echo "${REF_NAME} does not match app.py's VERSION ($own)" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Pick the images to publish
+      - name: Check the images are not published yet
         id: plan
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          # The recipe builds the tool image first, whose id lands on stdout too: the list is the last line
+          # The recipe builds the test stage first, whose id lands on stdout too: the list is the last line
           just images | tail -n 1 > images.json
-          echo '[]' > todo.json
           for row in $(jq -c '.[]' images.json); do
             image=$(echo "$row" | jq -r .image)
             tag=$(echo "$row" | jq -r .tag)
-            if bash .github/scripts/ghcr-tag-absent.sh "$image" "$tag"; then
-              jq -c --argjson row "$row" '. + [$row]' todo.json > next.json && mv next.json todo.json
-            else
-              status=$?
-              # 1: already published. The release's own tag must be new; a component's tag means it is unchanged
-              if [ "$status" -ne 1 ] || [ "$(echo "$row" | jq -r .release)" = true ]; then exit 1; fi
-              echo "skipped: $image:$tag is already published and unchanged"
-            fi
+            # Any answer but "not published" fails the release: the tag is the release's own
+            bash .github/scripts/ghcr-tag-absent.sh "$image" "$tag"
           done
-          echo "images=$(jq -c . todo.json)" >> "$GITHUB_OUTPUT"
-          echo "builds=$(jq -c '[.[] | (. + {arch: "amd64", runner: "ubuntu-24.04"}), (. + {arch: "arm64", runner: "ubuntu-24.04-arm"})]' todo.json)" >> "$GITHUB_OUTPUT"
+          echo "images=$(jq -c . images.json)" >> "$GITHUB_OUTPUT"
+          echo "builds=$(jq -c '[.[] | (. + {arch: "amd64", runner: "ubuntu-24.04"}), (. + {arch: "arm64", runner: "ubuntu-24.04-arm"})]' images.json)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [gate, preflight]
@@ -158,7 +151,7 @@ jobs:
           echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.title=$NAME" \
-            --annotation "index:org.opencontainers.image.description=Part of Moonie-Cams, which copies and translates camera streams." \
+            --annotation "index:org.opencontainers.image.description=Moonie-Cams, which copies and translates camera streams: every role in one image." \
             --annotation "index:org.opencontainers.image.source=$SOURCE" \
             --annotation "index:org.opencontainers.image.licenses=AGPL-3.0-or-later" \
             --annotation "index:org.opencontainers.image.version=$TAG" \
@@ -184,9 +177,8 @@ jobs:
           notes="Moonie-Cams $VERSION.
 
           - Guide: $SOURCE/blob/$REF_NAME/wiki/guide/en/index.md (French: $SOURCE/blob/$REF_NAME/wiki/guide/fr/index.md)
-          - Images (linux/amd64, linux/arm64), named by the compose file \`app.py render\` writes:
-            $SOURCE/pkgs/container/moonie-cams-go2rtc, $SOURCE/pkgs/container/moonie-cams-onvif-proxy,
-            $SOURCE/pkgs/container/moonie-cams-sentinel, $SOURCE/pkgs/container/moonie-cams-webhook and the renderer,
-            $SOURCE/pkgs/container/moonie-cams-tools
+          - Image (linux/amd64, linux/arm64), every role in one (go2rtc, the ONVIF proxy, the sentinel, the webhook
+            service and the renderer), named by the compose file \`app.py render\` writes:
+            $SOURCE/pkgs/container/moonie-cams
           - Install: $SOURCE/blob/$REF_NAME/README.md#install"
           gh release create "$REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Moonie-Cams $VERSION" --notes "$notes"

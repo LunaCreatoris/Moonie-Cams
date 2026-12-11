@@ -2,7 +2,7 @@
 # /api/health (on port 80) and the check can see the config file it loaded. Its source is never
 # reached (a documentation address): the check is about the stack, not the stream.
 # No ip and no host port: no macvlan network, so the check runs on any Docker host.
-# No state sentinel: the check builds only the go2rtc image.
+# No state sentinel: the check is about the stack, the sentinel has its own checks.
 cameras:
   - name: webcheck
     mode: copy

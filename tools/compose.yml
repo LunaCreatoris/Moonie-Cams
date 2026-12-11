@@ -8,14 +8,15 @@
 name: moonie-cams-tools
 services:
   render:
-    # The published tool image of this version (TOOLS_IMAGE in app.py), pulled when missing; built from the
-    # Dockerfile at the repository root, as `just tools` builds it, when it cannot be pulled
+    # The published image of this version (IMAGE in app.py), pulled when missing, in its render role: it renders
+    # with its own app.py, so the stack names the very image that rendered it. Built from the Dockerfile at the
+    # repository root, as `just image` builds it, when it cannot be pulled
     build: ..
-    image: ghcr.io/lunacreatoris/moonie-cams-tools:2.0.0
+    image: ghcr.io/lunacreatoris/moonie-cams:2.1.0
     volumes:
       - ..:/work
     working_dir: /work
     # Rendering needs no network
     network_mode: none
-    entrypoint: ["python", "app.py", "render"]
+    entrypoint: ["sh", "/app/moonie-cams.sh", "render"]
     command: ["cameras.yaml", "generated", "--env=.env"]

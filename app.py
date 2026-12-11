@@ -27,52 +27,45 @@ from urllib.parse import urlsplit
 import yaml
 
 # This release of Moonie-Cams; a vX.Y.Z tag publishes it (.github/workflows/release.yml) and must match it.
-VERSION = "2.0.0"
-# Where every image below is published, for linux/amd64 and linux/arm64. The rendered compose file names
-# these images and keeps each one's build folder, so compose pulls an image, or builds it when it cannot.
+VERSION = "2.1.0"
+# Where the image is published, for linux/amd64 and linux/arm64.
 REGISTRY = "ghcr.io/lunacreatoris"
-# go2rtc built from source by go2rtc/Dockerfile (upstream 1.9.15 plus every go2rtc/*.patch, on
-# the pinned upstream image). Bump the -pN suffix whenever the Dockerfile or a patch changes: a
-# published tag is never pushed again, so an unbumped change would never reach the registry.
-GO2RTC_IMAGE = f"{REGISTRY}/moonie-cams-go2rtc:1.9.15-p7"
-GO2RTC_DIR = Path(__file__).resolve().parent / "go2rtc"
-# The ONVIF proxy of mode proxy, built by proxy/Dockerfile. Bump the tag whenever proxy/ changes.
-PROXY_IMAGE = f"{REGISTRY}/moonie-cams-onvif-proxy:9"
-PROXY_DIR = Path(__file__).resolve().parent / "proxy"
-# The state sentinel next to every copy, built by sentinel/Dockerfile. Bump the tag whenever sentinel/ changes.
-SENTINEL_IMAGE = f"{REGISTRY}/moonie-cams-sentinel:3"
-SENTINEL_DIR = Path(__file__).resolve().parent / "sentinel"
-# The webhook service of a compose project, built by webhook/Dockerfile. Bump the tag whenever webhook/ changes.
-WEBHOOK_IMAGE = f"{REGISTRY}/moonie-cams-webhook:2"
-WEBHOOK_DIR = Path(__file__).resolve().parent / "webhook"
-# The tool image that renders cameras.yaml (Dockerfile at the root), as tools/compose.yml runs it. Tagged
-# with the release, as it changes with app.py.
-TOOLS_IMAGE = f"{REGISTRY}/moonie-cams-tools:{VERSION}"
+# The one image of Moonie-Cams, built by the Dockerfile at the root and tagged with the release (a published tag is
+# never pushed again). It holds every role (moonie-cams.sh): go2rtc built from source (upstream 1.9.15 plus every
+# go2rtc/*.patch, on the pinned upstream image), the ONVIF proxy, the state sentinel (which also posts to the
+# webhook) and the renderer. Every rendered service runs it, its role as its command.
+IMAGE = f"{REGISTRY}/moonie-cams:{VERSION}"
+# The roles moonie-cams.sh starts, one per container: what each rendered service passes as its command
+ROLES = ("go2rtc", "onvif-proxy", "sentinel", "render")
+# Every file the image is built from, relative to the root. The image keeps a copy in /app, and render copies them
+# next to the compose file (IMAGE_DIR), so compose builds the image there when it cannot pull it: the rendered
+# folder stands alone. The root .dockerignore lets in these and the test stage's requirements only.
+ROOT_DIR = Path(__file__).resolve().parent
+IMAGE_SOURCES = (
+    "Dockerfile",
+    "moonie-cams.sh",
+    "app.py",
+    "requirements.txt",
+    "go2rtc",
+    "proxy/requirements.txt",
+    "proxy/onvif_proxy.py",
+    "sentinel/sentinel.py",
+    "sentinel/webhook.py",
+)
+IMAGE_DIR = "image"
 # Every image a release publishes, and the folder it is built from
-PUBLISHED_IMAGES = {
-    GO2RTC_IMAGE: "go2rtc",
-    PROXY_IMAGE: "proxy",
-    SENTINEL_IMAGE: "sentinel",
-    WEBHOOK_IMAGE: "webhook",
-    TOOLS_IMAGE: ".",
-}
-# Its service name. It has no container_name: compose names it <project>-cams-webhook-1, so two
-# projects on one host never collide.
-WEBHOOK_SERVICE = "cams-webhook"
-# A camera named webhook would get the container cams-webhook, easy to mistake for that service
+PUBLISHED_IMAGES = {IMAGE: "."}
+# 2.0's webhook service was the container cams-webhook: a camera named webhook would be mistaken for it
 RESERVED_NAMES = {"webhook"}
+OLD_WEBHOOK_CONTAINER = "cams-webhook"
+# The optional bearer token the sentinels send to the webhook, from secrets/<key>
 WEBHOOK_TOKEN_KEY = "CAMS_WEBHOOK_TOKEN"
-# The sentinels write one state file per camera to this volume; the webhook service reads it.
-STATE_VOLUME = "state"
-STATE_DIR = "/state"
 # The compose project, overridden by COMPOSE_PROJECT_NAME in .env (one project per stack on a host)
 DEFAULT_PROJECT = "moonie-cams"
 # Docker compose's own rule for a project name
 PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9_-]*", re.ASCII)
 # What --host-dir may hold: an absolute POSIX path, nothing a compose short entry or a shell trips on
 HOST_DIR_RE = re.compile(r"/[A-Za-z0-9/._-]+", re.ASCII)
-# Docker's own rule for a network name
-NETWORK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
 
 PLACEHOLDER = "CHANGE_ME"
 
@@ -160,13 +153,6 @@ SENTINEL_HARDENING = {
     "read_only": True,
     "cap_drop": ["ALL"],
     "cap_add": ["NET_ADMIN"],
-    "security_opt": ["no-new-privileges:true"],
-}
-# The webhook service reads files and posts over HTTP: no capability, a read-only root, and its
-# image runs it as uid 65534.
-WEBHOOK_HARDENING = {
-    "read_only": True,
-    "cap_drop": ["ALL"],
     "security_opt": ["no-new-privileges:true"],
 }
 # Port the sentinel probes when the source URL gives none, by scheme (go2rtc's source kinds).
@@ -305,7 +291,9 @@ def check_camera(cam: dict, allow_placeholders: bool) -> None:
         raise ConfigError(f"camera name {name!r}: use lowercase letters, digits and _ (max 31)")
     where = f"camera {name}"
     if name in RESERVED_NAMES:
-        raise ConfigError(f"{where}: the name {name} is reserved (container {WEBHOOK_SERVICE}); pick another")
+        raise ConfigError(
+            f"{where}: the name {name} is reserved (container {OLD_WEBHOOK_CONTAINER} in 2.0); pick another"
+        )
     if cam.get("input") not in INPUT_CODEC:
         raise ConfigError(f"{where}: input must be one of {sorted(INPUT_CODEC)}")
     if not isinstance(cam.get("source"), str) or not cam["source"]:
@@ -593,8 +581,9 @@ def compose_service(cam: dict, config_text: str, files: str = ".") -> tuple[dict
     name = cam["name"]
     keys = sorted(set(SECRET_REF_RE.findall(config_text)))
     service: dict = {
-        "build": "./go2rtc",
-        "image": GO2RTC_IMAGE,
+        "build": f"./{IMAGE_DIR}",
+        "image": IMAGE,
+        "command": ["go2rtc"],
         "container_name": container_name(name),
         "restart": "unless-stopped",
         "environment": {"TZ": "${TZ:-UTC}", "CREDENTIALS_DIRECTORY": "/run/secrets", **onvif_env(cam)},
@@ -627,8 +616,9 @@ def proxy_service(cam: dict) -> dict:
         streams[urlsplit(cam["source_sub"]).path] = f"{name}_sub"
     account, keys = proxy_account_env(cam)
     service = {
-        "build": "./proxy",
-        "image": PROXY_IMAGE,
+        "build": f"./{IMAGE_DIR}",
+        "image": IMAGE,
+        "command": ["onvif-proxy"],
         "container_name": f"cams-{name}-onvif",
         "restart": "unless-stopped",
         "network_mode": f"service:cam-{name}",
@@ -654,18 +644,20 @@ def proxy_service(cam: dict) -> dict:
     return service
 
 
-def mirror_service(cam: dict, config: dict) -> dict | None:
+def mirror_service(cam: dict, config: dict, hook: dict | None) -> dict | None:
     """The state sentinel of a copy, in its network namespace, or None when go2rtc listens on
-    nothing (an RTMP push only): no client to hide from, and no port to watch go2rtc on."""
+    nothing (an RTMP push only): no client to hide from, and no port to watch go2rtc on. With hook
+    ({"project", "token"}: CAMS_WEBHOOK_URL is set), it also posts its state changes there."""
     listens = [config["rtsp"]["listen"], config["api"]["listen"]]
     watch = next((listen.rsplit(":", 1)[1] for listen in listens if listen), None)
     if watch is None:
         return None
     name = cam["name"]
     host, port = mirror_target(cam["source"])
-    return {
-        "build": "./sentinel",
-        "image": SENTINEL_IMAGE,
+    service = {
+        "build": f"./{IMAGE_DIR}",
+        "image": IMAGE,
+        "command": ["sentinel"],
         "container_name": f"cams-{name}-mirror",
         "restart": "unless-stopped",
         "network_mode": f"service:cam-{name}",
@@ -676,11 +668,20 @@ def mirror_service(cam: dict, config: dict) -> dict | None:
             "MIRROR_PORT": str(port),
             "WATCH_PORT": watch,
             "CAMERA": name,
-            "STATE_DIR": STATE_DIR,
         },
-        # The only writable place: the state file the webhook service reads
-        "volumes": [f"{STATE_VOLUME}:{STATE_DIR}"],
     }
+    if hook:
+        # Taken from .env by docker compose, so the URL never lands in the rendered folder
+        service["environment"].update(
+            {
+                "CAMS_WEBHOOK_URL": "${CAMS_WEBHOOK_URL:-}",
+                "CAMS_WEBHOOK_ON_START": "${CAMS_WEBHOOK_ON_START:-false}",
+                "WEBHOOK_HOST": hook["project"],
+            }
+        )
+        if hook["token"]:
+            service["secrets"] = [{"source": WEBHOOK_TOKEN_KEY.lower(), "target": WEBHOOK_TOKEN_KEY}]
+    return service
 
 
 def env_value(raw: str, where: str) -> str:
@@ -730,22 +731,14 @@ def read_env(path: Path) -> dict:
 
 
 def check_webhook(env: dict) -> bool:
-    """True when the webhook service posts somewhere (CAMS_WEBHOOK_URL set). The URL is never echoed:
-    its path is the webhook's secret."""
+    """True when the sentinels post to a webhook (CAMS_WEBHOOK_URL set). The URL is never echoed: its
+    path is the webhook's secret."""
     url = env.get("CAMS_WEBHOOK_URL", "").strip()
     if not url:
         return False
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ConfigError(".env: CAMS_WEBHOOK_URL must be an http:// or https:// URL")
-    network = env.get("CAMS_WEBHOOK_NETWORK", "").strip()
-    if not network:
-        raise ConfigError(
-            ".env: CAMS_WEBHOOK_NETWORK is required when CAMS_WEBHOOK_URL is set: the Docker network the"
-            " endpoint is reachable on (e.g. the network n8n is on)"
-        )
-    if not NETWORK_RE.fullmatch(network):
-        raise ConfigError(f".env: CAMS_WEBHOOK_NETWORK {network!r} is not a Docker network name")
     return True
 
 
@@ -760,29 +753,18 @@ def project_name(env: dict) -> str:
     return project
 
 
-def webhook_service(project: str, posts: bool, token: bool) -> dict:
-    """The one webhook service of the project. Without a URL it joins no network at all and idles."""
-    service: dict = {
-        "build": "./webhook",
-        "image": WEBHOOK_IMAGE,
-        "restart": "unless-stopped",
-        **WEBHOOK_HARDENING,
-        # Taken from .env by docker compose, so the URL never lands in the rendered folder
-        "environment": {
-            "CAMS_WEBHOOK_URL": "${CAMS_WEBHOOK_URL:-}",
-            "CAMS_WEBHOOK_ON_START": "${CAMS_WEBHOOK_ON_START:-false}",
-            "WEBHOOK_HOST": project,
-            "STATE_DIR": STATE_DIR,
-        },
-        "volumes": [f"{STATE_VOLUME}:{STATE_DIR}:ro"],
-    }
-    if posts:
-        service["networks"] = ["webhook"]
-    else:
-        service["network_mode"] = "none"
-    if token:
-        service["secrets"] = [{"source": WEBHOOK_TOKEN_KEY.lower(), "target": WEBHOOK_TOKEN_KEY}]
-    return service
+def copy_image_sources(target: Path) -> None:
+    """Copy every file the image is built from (IMAGE_SOURCES) into target, refilled in place, without what a
+    local test run leaves behind."""
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+    for name in IMAGE_SOURCES:
+        source = ROOT_DIR / name
+        dest = target / name
+        if source.is_dir():
+            shutil.copytree(source, dest, dirs_exist_ok=True, ignore=ignore)
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
 
 
 def check_host_dir(host_dir: str) -> PurePosixPath:
@@ -806,6 +788,12 @@ def render(
     host = check_host_dir(host_dir) if host_dir is not None else None
     posts = check_webhook(env or {})
     project = project_name(env or {})
+    if (env or {}).get("CAMS_WEBHOOK_NETWORK", "").strip():
+        print(
+            "warning: .env: CAMS_WEBHOOK_NETWORK is no longer used (2.1.0): each sentinel posts from its camera's"
+            " network, which must reach the webhook endpoint",
+            file=sys.stderr,
+        )
     data = yaml.safe_load(cameras_file.read_text(encoding="utf-8")) or {}
     cameras = data.get("cameras")
     if not isinstance(cameras, list) or not cameras:
@@ -827,14 +815,12 @@ def render(
     compose: dict = {"name": project, "services": {}, "secrets": {}}
     written = []
     out_dir.mkdir(parents=True, exist_ok=True)
-    # The compose file builds go2rtc from this copy, so the rendered folder stands alone.
+    # The compose file builds the image from this copy of its sources, so the rendered folder stands alone.
     # Copied over in place: never delete a folder to recreate it.
-    shutil.copytree(GO2RTC_DIR, out_dir / "go2rtc", dirs_exist_ok=True)
-    # Same for the ONVIF proxy's and the sentinel's build folders, without what a local test run
-    # leaves behind.
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
-    if any(cam.get("mode") == "proxy" for cam in cameras):
-        shutil.copytree(PROXY_DIR, out_dir / "proxy", dirs_exist_ok=True, ignore=ignore)
+    copy_image_sources(out_dir / IMAGE_DIR)
+    # With a webhook, every sentinel posts its own changes; the token is optional: its secret exists only when its
+    # file does
+    hook = {"project": project, "token": (out_dir / secrets_dir / WEBHOOK_TOKEN_KEY).is_file()} if posts else None
     for cam in cameras:
         if warning := output_auth_warning(cam):
             print(warning, file=sys.stderr)
@@ -848,19 +834,12 @@ def render(
         compose["services"][f"cam-{cam['name']}"] = service
         if cam.get("mode") == "proxy":
             compose["services"][f"cam-{cam['name']}-onvif"] = proxy_service(cam)
-        if cam.get("mirror_state", True) and (mirror := mirror_service(cam, config)):
+        if cam.get("mirror_state", True) and (mirror := mirror_service(cam, config, hook)):
             compose["services"][f"cam-{cam['name']}-mirror"] = mirror
-            shutil.copytree(SENTINEL_DIR, out_dir / "sentinel", dirs_exist_ok=True, ignore=ignore)
         for key in keys:
             compose["secrets"][key.lower()] = {"file": (secret_files / key).as_posix()}
-    if any(name.endswith("-mirror") for name in compose["services"]):
-        # The token is optional: its secret exists only when its file does
-        token = (out_dir / secrets_dir / WEBHOOK_TOKEN_KEY).is_file()
-        compose["services"][WEBHOOK_SERVICE] = webhook_service(compose["name"], posts, token)
-        compose["volumes"] = {STATE_VOLUME: {}}
-        if token:
-            compose["secrets"][WEBHOOK_TOKEN_KEY.lower()] = {"file": (secret_files / WEBHOOK_TOKEN_KEY).as_posix()}
-        shutil.copytree(WEBHOOK_DIR, out_dir / "webhook", dirs_exist_ok=True, ignore=ignore)
+    if hook and hook["token"] and any(name.endswith("-mirror") for name in compose["services"]):
+        compose["secrets"][WEBHOOK_TOKEN_KEY.lower()] = {"file": (secret_files / WEBHOOK_TOKEN_KEY).as_posix()}
     if any(cam.get("ip") is not None for cam in cameras):
         compose["networks"] = {
             "lan": {
@@ -876,11 +855,6 @@ def render(
                 },
             }
         }
-    if posts and WEBHOOK_SERVICE in compose["services"]:
-        compose.setdefault("networks", {})["webhook"] = {
-            "external": True,
-            "name": "${CAMS_WEBHOOK_NETWORK:?set CAMS_WEBHOOK_NETWORK in .env}",
-        }
     if not compose["secrets"]:
         del compose["secrets"]
     path = out_dir / "compose.yml"
@@ -893,14 +867,12 @@ def render(
 
 def published_images() -> list[dict]:
     """The images a release publishes, as its workflow reads them (`just images`): the repository, its short
-    name, the tag, the build folder, and whether the tag is the release's own. A release fails when its own tag
-    is already published; a component whose own tag is (it has not changed since) is skipped, never pushed again."""
+    name, the tag and the build folder. Each one is tagged with the release, and a release fails when a tag is
+    already published: a version is never pushed again."""
     images = []
     for ref, folder in PUBLISHED_IMAGES.items():
         image, tag = ref.rsplit(":", 1)
-        images.append(
-            {"image": image, "name": image.rsplit("/", 1)[1], "tag": tag, "context": folder, "release": tag == VERSION}
-        )
+        images.append({"image": image, "name": image.rsplit("/", 1)[1], "tag": tag, "context": folder})
     return images
 
 

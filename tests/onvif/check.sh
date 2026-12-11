@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs inside the patched go2rtc image (`just onvif-check`), started with
+# Runs inside the Moonie-Cams image (`just onvif-check`), started with
 # ONVIF_WIDTH=1280 ONVIF_HEIGHT=720 ONVIF_FPS=10 ONVIF_BITRATE=600.
 # 0. check-secrets.sh, the image's entrypoint, under the image's own busybox sh: a secret holding
 #    '"', or a no-break space (go2rtc would trim it, the script would not), stops the start with
@@ -25,7 +25,7 @@ set -eu
 
 secrets=$(mktemp -d)
 printf 'bad"value' > "$secrets/CHECK_SOURCE_PASSWORD"
-if out=$(CREDENTIALS_DIRECTORY=$secrets sh /usr/local/bin/check-secrets.sh go2rtc -config /check/go2rtc.yaml 2>&1); then
+if out=$(CREDENTIALS_DIRECTORY=$secrets sh /app/go2rtc/check-secrets.sh go2rtc -config /check/go2rtc.yaml 2>&1); then
     echo "FAIL check-secrets.sh started go2rtc with a secret holding a double quote" >&2
     exit 1
 fi
@@ -33,7 +33,7 @@ want='secret CHECK_SOURCE_PASSWORD holds a character go2rtc'"'"'s config cannot 
 [ "$out" = "$want" ] || { echo "FAIL check-secrets.sh said '$out', want '$want'" >&2; exit 1; }
 echo "ok   bad secret refused: $out"
 printf 'bad\302\240value' > "$secrets/CHECK_SOURCE_PASSWORD"
-if out=$(CREDENTIALS_DIRECTORY=$secrets sh /usr/local/bin/check-secrets.sh go2rtc -config /check/go2rtc.yaml 2>&1); then
+if out=$(CREDENTIALS_DIRECTORY=$secrets sh /app/go2rtc/check-secrets.sh go2rtc -config /check/go2rtc.yaml 2>&1); then
     echo "FAIL check-secrets.sh started go2rtc with a secret holding a no-break space" >&2
     exit 1
 fi
@@ -42,7 +42,7 @@ echo "ok   no-break space refused: $out"
 # The camera password of step 6, raw, as an operator writes it
 printf 'p@ss^wo:rd/1 %%#?[] Zone \316\251 \303\234\n' > "$secrets/CHECK_SOURCE_PASSWORD"
 
-CREDENTIALS_DIRECTORY=$secrets sh /usr/local/bin/check-secrets.sh go2rtc -config /check/go2rtc.yaml &
+CREDENTIALS_DIRECTORY=$secrets sh /app/go2rtc/check-secrets.sh go2rtc -config /check/go2rtc.yaml &
 go2rtc_pid=$!
 
 profiles() {
@@ -162,8 +162,8 @@ webrtc: {listen: ""}
 srtp: {listen: ""}
 log: {format: text, level: error}
 YAML
-CREDENTIALS_DIRECTORY=$secrets sh /usr/local/bin/check-secrets.sh go2rtc -config "$work/camera.yaml" &
-CREDENTIALS_DIRECTORY=$secrets sh /usr/local/bin/check-secrets.sh go2rtc -config "$work/copy.yaml" &
+CREDENTIALS_DIRECTORY=$secrets sh /app/go2rtc/check-secrets.sh go2rtc -config "$work/camera.yaml" &
+CREDENTIALS_DIRECTORY=$secrets sh /app/go2rtc/check-secrets.sh go2rtc -config "$work/copy.yaml" &
 # "STATUS BYTES" of a snapshot; go2rtc answers a failed one with an empty 200, so both count
 frame() { curl -sS -o /dev/null -w '%{http_code} %{size_download}' --max-time 20 "http://127.0.0.1:1986/api/frame.jpeg?src=$1" || true; }
 jpeg() { case $1 in "200 0" | "200 ") return 1 ;; "200 "*) return 0 ;; *) return 1 ;; esac; }
@@ -198,7 +198,7 @@ webrtc: {listen: ""}
 srtp: {listen: ""}
 log: {format: text, level: error}
 YAML
-CREDENTIALS_DIRECTORY=$secrets sh /usr/local/bin/check-secrets.sh go2rtc -config "$work/auth.yaml" &
+CREDENTIALS_DIRECTORY=$secrets sh /app/go2rtc/check-secrets.sh go2rtc -config "$work/auth.yaml" &
 lan="http://$ip:1987"
 i=0
 until [ "$(curl -s -o /dev/null -w '%{http_code}' "$lan/api/frame.jpeg?src=cam")" = 401 ]; do

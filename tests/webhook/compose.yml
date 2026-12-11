@@ -1,12 +1,12 @@
-# `just webhook-check`: a camera goes down and comes back, and an HTTP endpoint gets both changes.
-# A fake camera, a stand-in copy with its sentinel (which writes the state volume), cams-webhook
-# (which reads it) and a fake receiver. The sentinel and cams-webhook share no network, as on a
-# camera VLAN that cannot reach the endpoint: only the volume links them. Every address is in
-# TEST-NET-1 (documentation only), and both networks are internal: nothing on the LAN is reached.
+# `just webhook-check`: a camera goes down and comes back, and an HTTP endpoint gets both changes,
+# posted by the copy's own sentinel. A fake camera, a stand-in copy with its sentinel (which posts
+# from the copy's network namespace, so the endpoint sits on the camera's network) and a fake
+# receiver. Every address is in TEST-NET-1 (documentation only), and the network is internal:
+# nothing on the LAN is reached.
 name: moonie-cams-webhook-check
 
 x-python: &python
-  # Same pinned base as sentinel/Dockerfile and webhook/Dockerfile
+  # The stand-ins: a plain Python, pinned by tag and digest
   image: python:3.13.18-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
   environment:
     PYTHONDONTWRITEBYTECODE: "1"
@@ -20,11 +20,6 @@ networks:
       config:
         - subnet: 192.0.2.0/24
           ip_range: 192.0.2.128/25
-  hook:
-    internal: true
-
-volumes:
-  state: {}
 
 secrets:
   cams_webhook_token:
@@ -50,12 +45,13 @@ services:
         ipv4_address: 192.0.2.20
 
   cam-mirror:
-    build: ../../sentinel
-    image: moonie-cams-sentinel:webhook-check
+    # The image `just image` builds, in its sentinel role, as the rendered compose runs it with a webhook
+    # (app.py mirror_service); a test checks it
+    image: ${CAMS_IMAGE:?set by just webhook-check}
+    command: [sentinel]
     restart: unless-stopped
     network_mode: service:cam
-    depends_on: [cam]
-    # Same hardening and mount as the rendered compose (app.py mirror_service); a test checks it
+    depends_on: [cam, receiver]
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
     read_only: true
@@ -65,41 +61,21 @@ services:
       MIRROR_PORT: "554"
       WATCH_PORT: "554"
       CAMERA: cam
-      STATE_DIR: /state
-    volumes:
-      - state:/state
-
-  cams-webhook:
-    build: ../../webhook
-    image: moonie-cams-webhook:check
-    restart: unless-stopped
-    # Same hardening and mount as the rendered compose (app.py webhook_service); a test checks it
-    cap_drop: [ALL]
-    read_only: true
-    security_opt: ["no-new-privileges:true"]
-    environment:
       CAMS_WEBHOOK_URL: http://receiver:8080/webhook/check
       CAMS_WEBHOOK_ON_START: "false"
       WEBHOOK_HOST: moonie-cams-webhook-check
-      STATE_DIR: /state
-    volumes:
-      - state:/state:ro
     secrets:
       - source: cams_webhook_token
         target: CAMS_WEBHOOK_TOKEN
-    networks: [hook]
 
-  # The endpoint: records every POST
+  # The endpoint, on the camera's network: records every POST
   receiver:
     <<: *python
     command: ["python", "/check/webhook/receiver.py"]
-    networks: [hook]
+    networks: [test]
 
   expect:
     <<: *python
     profiles: [check]
     entrypoint: ["python", "/check/webhook/expect.py"]
-    volumes:
-      - ../:/check:ro
-      - state:/state:ro
-    networks: [hook]
+    networks: [test]

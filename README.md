@@ -37,22 +37,24 @@ camera and its clients except go2rtc.
 - `output_auth: false` on a camera opens ONVIF and its HTTP outputs to the LAN again (RTSP keeps
   its account), for a client that cannot log in; `just render` warns for each such camera.
 
-Upgrading an install from before output authentication: see "Upgrade: output authentication".
+Upgrading from 2.0: see "Upgrade: 2.0 to 2.1 (one image)"; from before output authentication: see "Upgrade:
+output authentication".
 
 A step-by-step guide, from the first camera to adding it to an ONVIF client, is in
 [`wiki/guide/en/index.md`](wiki/guide/en/index.md) (also [in French](wiki/guide/fr/index.md)).
 
 ## Install
 
-Every image is published for linux/amd64 and linux/arm64 on GitHub's registry (`ghcr.io/lunacreatoris/moonie-cams-*`:
-go2rtc, the ONVIF proxy, the sentinel, the webhook service and the renderer), and the rendered compose file names them:
+One image holds everything, published for linux/amd64 and linux/arm64 on GitHub's registry
+(`ghcr.io/lunacreatoris/moonie-cams:2.1.0`: go2rtc, the ONVIF proxy, the sentinel and the renderer, see "One image,
+one role per container"), and the rendered compose file names it:
 
 ```sh
 git clone https://github.com/LunaCreatoris/Moonie-Cams.git && cd Moonie-Cams
 cp .env.example .env && cp cameras.example.yaml cameras.yaml   # set the LAN, describe the cameras
 # write each password to secrets/<KEY>, as Set up says below
-docker compose -f tools/compose.yml run --rm render             # renders generated/ with the published renderer
-docker compose --env-file .env -f generated/compose.yml up -d   # pulls the published images, starts every copy
+docker compose -f tools/compose.yml run --rm render             # renders generated/ with the published image
+docker compose --env-file .env -f generated/compose.yml up -d   # pulls the published image, starts every copy
 ```
 
 ## Requirements
@@ -78,7 +80,7 @@ docker compose --env-file .env -f generated/compose.yml up -d   # pulls the publ
      HLS, WebRTC and the snapshot. Every camera with an output needs it (not a proxied one, which
      uses the camera's account).
 4. Optional: to be told when a camera goes down or comes back, see "Webhook support".
-5. Render and start, one of two ways below. Compose pulls the published images (see Install); built
+5. Render and start, one of two ways below. Compose pulls the published image (see Install); built
    from this repository on the Docker host instead, the first build of the patched go2rtc takes a
    few minutes (see "How it is built").
 
@@ -100,10 +102,10 @@ docker compose -f tools/compose.yml run --rm render
 docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans
 ```
 
-The first command renders `cameras.yaml` into `generated/` in the tool image (Docker only, no Python
+The first command renders `cameras.yaml` into `generated/` with the image's render role (Docker only, no Python
 on the host; `tools/compose.yml` sits in its own folder so the stack's `.env` never renames it). The
-second pulls the published images and starts every copy (with `--build`, it builds them from this
-checkout instead: each service keeps its build folder, also used when an image cannot be pulled);
+second pulls the published image and starts every copy (with `--build`, it builds it from the copy of its sources
+the render puts in `generated/image/`, also used when the image cannot be pulled);
 `logs -f [service]` and `down` take the same `--env-file .env -f generated/compose.yml`. On a Linux host the rendered files belong to root, as
 with `just render`; add `--user "$(id -u):$(id -g)"` after `run` to keep them yours.
 
@@ -136,20 +138,24 @@ compose text alone from an empty folder.
 ### Several stacks, and the checks
 
 Several stacks on one Docker host (for example one per camera VLAN): give each checkout its own
-`COMPOSE_PROJECT_NAME` in `.env` (default `moonie-cams`). The project's volume, `lan` network and
-webhook container (`<project>-cams-webhook-1`) are then its own; camera names must still differ
-between stacks, since each copy's container is `cams-<name>`.
+`COMPOSE_PROJECT_NAME` in `.env` (default `moonie-cams`). The project's `lan` network is then its own, and
+each webhook message names it (`host`); camera names must still differ between stacks, since each copy's
+container is `cams-<name>`.
 
 `just check` lints and runs every test, renders the example and validates it with `docker compose config`.
 `just ci` runs `just lint-workflows` (actionlint and ShellCheck on `.github/`) and `just check`, and is the
 merge gate: GitHub Actions runs the same `just ci` on every push to `main` and every pull request, on an arm64
 Linux runner (`.github/workflows/ci.yml`), and a change merges only on a green `just ci`.
 
-A `vX.Y.Z` tag on `main`, equal to `VERSION` in `app.py`, runs the same gate, then publishes every image of
-`PUBLISHED_IMAGES` in `app.py` (`just images` lists them) for linux/amd64 and linux/arm64, and opens the GitHub
-release (`.github/workflows/release.yml`). A published tag is never pushed again: the renderer is tagged with the
-release, which fails if that tag exists; go2rtc, the proxy, the sentinel and the webhook service carry their own
-tags, bumped whenever their folder changes, and a release skips one whose tag is already published.
+A `vX.Y.Z` tag on `main`, equal to `VERSION` in `app.py`, runs the same gate, then publishes the image of
+`PUBLISHED_IMAGES` in `app.py` (`just images` lists it), `ghcr.io/lunacreatoris/moonie-cams:<VERSION>`, for
+linux/amd64 and linux/arm64, and opens the GitHub release (`.github/workflows/release.yml`). A published tag is
+never pushed again: the image is tagged with the release, which fails if that tag exists.
+
+`just roles-check` builds the image and proves each container still gets only its own role: an unknown role or
+an argument is refused, the sentinel runs as PID 1 with `NET_ADMIN` only and stops on SIGTERM, go2rtc runs
+under tini, `nft` works with `NET_ADMIN` and fails without it, no file in the image is setuid or carries a
+capability, and the render role runs as any user with no capability and no network.
 
 Before publishing a fork or a change, `just privacy-check` scans every tracked file for the words that
 would identify your own deployment (host names, domains, room or camera names, address ranges). Keep that
@@ -296,8 +302,8 @@ connection.
 
 ## State mirror: a copy is down while its camera is
 
-Every copy, in every mode, has a state sentinel next to it (`cam-<name>-mirror`, built from
-`sentinel/`). While the real camera is down, the copy looks unplugged: no ping, no ONVIF, no RTSP,
+Every copy, in every mode, has a state sentinel next to it (`cam-<name>-mirror`, the image's
+`sentinel` role, `sentinel/sentinel.py`). While the real camera is down, the copy looks unplugged: no ping, no ONVIF, no RTSP,
 nothing. It comes back on its own with the camera. Without it, a copy whose camera is off keeps
 answering ONVIF, and an ONVIF client shows it online with no picture.
 
@@ -348,8 +354,8 @@ closes it again, and after the copy stays stopped past the sentinel's restart, `
 ## Webhook support
 
 When a source camera goes down or comes back, Cams POSTs one JSON message to an HTTP endpoint of
-your choice: anything that accepts a JSON POST. It is built on the state mirror: a camera with
-`mirror_state: false` sends nothing.
+your choice: anything that accepts a JSON POST. It is built on the state mirror: each camera's
+sentinel sends its own changes, so a camera with `mirror_state: false` sends nothing.
 
 The body, `Content-Type: application/json`:
 
@@ -369,62 +375,44 @@ With a token, the request also carries `Authorization: Bearer <token>`.
 
 ### Set it up
 
-1. Create the endpoint: any HTTP receiver that accepts a `POST` with a JSON body. Note its URL.
+1. Create the endpoint: any HTTP receiver that accepts a `POST` with a JSON body. Note its URL. It
+   must be reachable **from the cameras' network**: each sentinel sends from its copy's own address
+   on that network. With macvlan, the Docker host itself is not reachable from there (see "Known
+   limits"): run the endpoint on another machine, or add a macvlan shim on the host.
 2. In `.env`:
-   - `CAMS_WEBHOOK_URL`: that URL, `http://` or `https://`;
-   - `CAMS_WEBHOOK_NETWORK`: the existing Docker network the endpoint is reachable on (for
-     example the network the receiver's container is on). Required whenever `CAMS_WEBHOOK_URL` is set: `just render` fails early
-     without it;
-   - `CAMS_WEBHOOK_ON_START`: `true` to also post the state of each camera `cams-webhook` sees
-     for the first time, at its start or later (default `false`: only changes are posted).
+   - `CAMS_WEBHOOK_URL`: that URL, `http://` or `https://`. Empty: off, and the render gives the
+     sentinels no webhook setting at all;
+   - `CAMS_WEBHOOK_ON_START`: `true` to also post the first state a sentinel sees when it starts
+     (default `false`: only changes are posted).
 3. Optional token: put it in `secrets/CAMS_WEBHOOK_TOKEN` (one line, printable ASCII, no space),
-   readable by uid 65534 (`chmod 644` on Linux), and check it on the endpoint's side (header
-   `Authorization`, value `Bearer <token>`). The file is
-   mounted only when it exists at `just render`.
-4. `just up`. `just logs cams-webhook` shows one line per message sent.
+   and check it on the endpoint's side (header `Authorization`, value `Bearer <token>`). It is
+   mounted into each sentinel only when the file exists at `just render` and a URL is set.
+4. `just up`. `just logs cam-c100-mirror` shows one line per message sent.
 
 ### How it works
 
-- **Each sentinel writes, never posts.** A sentinel sits in its copy's network namespace, on the
-  camera's VLAN, which may not reach the endpoint (an isolated VLAN). So it only writes its state
-  to `<camera>.json` on a small named volume of the project (`state`, mounted at `/state`, the one
-  writable place of its read-only root), at start and at each change: written whole under a hidden
-  name, then renamed over the old file, so a reader never sees half of it. It holds no secret.
-- **One `cams-webhook` service per project** (container `<project>-cams-webhook-1`, e.g.
-  `moonie-cams-cams-webhook-1`, so two projects on one host never collide; built from `webhook/`,
-  one Python stdlib file) mounts that volume read-only, reads it every 2 s, and posts each state
-  that differs from the last one it saw for that camera. It tracks 256 cameras at most (one log
-  line when that cap is hit). It joins `CAMS_WEBHOOK_NETWORK` only, never a camera VLAN. With
-  `CAMS_WEBHOOK_URL` empty it joins no network at all (`network_mode: none`), logs one line that the
-  webhook is off and idles. It is rendered whenever at least one camera has the mirror on.
-- **One start rule.** It keeps the last state per camera in memory. The state of a camera it sees
-  for the first time (at its own start, or a camera added later) is only remembered, never posted,
-  unless `CAMS_WEBHOOK_ON_START=true`; only the changes after that are posted. So a restart never
-  repeats old news, and a sentinel that restarts with the same state posts nothing.
-- **No replay.** Changes that happen while `cams-webhook` is down are not replayed: after its
-  restart it only knows the states it finds then. Changes while the endpoint is down are not
-  replayed either: each camera has a one-slot mailbox holding only its latest pending state, so a
-  camera that flaps during an outage gives at most its latest state once the endpoint is back.
-- **Failures.** A post is tried 4 times (after 2, 5 then 10 s), then logged and dropped. A `4xx`
-  answer other than `408` and `429` is final: logged and dropped at once, never retried. Each
-  camera has its own mailbox and worker: a slow or failing endpoint never delays another camera.
-  Redirects are not followed (they would carry the token elsewhere). The token and the URL's path
-  (which often carries the endpoint's secret) are never logged.
-- **The state volume is shared.** Every sentinel mounts it read-write, so any sentinel can write
-  any camera's file. `cams-webhook` treats each file as hostile: it never follows a symlink, never
-  blocks on a FIFO, skips anything that is not a regular file of at most 4 KiB, and skips a file
-  whose `camera` is not its own file name (`c100.json` speaks for `c100` only). The body is built
-  from `camera`, `state` (`online` or `offline`), `since` and `source` only, each a string of at
-  most 64 characters, plus `host`; a file that fails this is skipped. A skipped file is logged
-  once by name, never by content.
-- **Hardened.** Every capability dropped, read-only root, `no-new-privileges`, uid 65534. The URL
-  comes from `.env` through docker compose and never lands in `generated/`.
-- The camera name `webhook` is reserved (its container `cams-webhook` would read as the webhook service).
+- **Each sentinel posts its own changes.** At each change of its camera's state, the sentinel hands
+  the message to a worker thread, which posts it: a slow or failing endpoint never delays the probes
+  or the nft rules. Nothing is written to disk and no other container is involved.
+- **One start rule.** The first state a sentinel sees after it starts is only remembered, never
+  posted, unless `CAMS_WEBHOOK_ON_START=true`; only the changes after that are posted. So a restart
+  never repeats old news.
+- **No replay.** Changes while the endpoint is down are not replayed: the camera has a one-slot
+  mailbox holding only its latest pending state, so a camera that flaps during an outage gives at
+  most its latest state once the endpoint is back, and a state equal to the one last sent is dropped.
+- **Failures.** A post is tried 4 times (after 2, 5 then 10 s, 5 s timeout each), then logged and
+  dropped. A `4xx` answer other than `408` and `429` is final: logged and dropped at once, never
+  retried. Redirects are not followed (they would carry the token elsewhere). The token and the
+  URL's path (which often carries the endpoint's secret) are never logged.
+- **Small, in a privileged process.** The sentinel holds `NET_ADMIN` in its copy's namespace, so the
+  sending code stays small: Python's standard library, one POST of a few hundred bytes, the answer's
+  status only (its body is never read). The answer reaches a closed copy too, as a reply to a flow
+  the copy opened. The URL comes from `.env` through docker compose and never lands in `generated/`.
+- The camera name `webhook` stays reserved (2.0's webhook container was `cams-webhook`).
 
-`just webhook-check` proves it: a fake camera, a stand-in copy and its sentinel, `cams-webhook` and a
-fake endpoint, with no network between the sentinel and the endpoint. Nothing is posted at start;
-the camera is killed and the endpoint gets `offline`; it comes back and the endpoint gets `online`,
-each once, with the token header.
+`just webhook-check` proves it: a fake camera, a stand-in copy, its sentinel and a fake endpoint on
+the camera's network. Nothing is posted at start; the camera is killed and the endpoint gets
+`offline`; it comes back and the endpoint gets `online`, each once, with the token header.
 
 ## Outputs of one copy
 
@@ -702,6 +690,26 @@ stream). A plain copy carries no pan-tilt and no events: use `mode: proxy` for t
 
 ## How it is built
 
+### One image, one role per container
+
+Moonie-Cams is one image, `ghcr.io/lunacreatoris/moonie-cams:<version>`, built by the `Dockerfile` at the root.
+Its entrypoint, `moonie-cams.sh`, runs one role per container, named by the service's command in the rendered
+compose file; anything else (no role, an unknown one, a runtime role given an argument) is refused. Each
+container still runs one program, with only what its service grants:
+
+| Service (container)                      | Role          | Program                                    | Runs as, with                                             |
+|------------------------------------------|---------------|--------------------------------------------|-----------------------------------------------------------|
+| `cam-<name>` (`cams-<name>`)             | `go2rtc`      | `check-secrets.sh`, then go2rtc, under tini | root, Docker's default capabilities, as upstream's image  |
+| `cam-<name>-onvif` (`cams-<name>-onvif`) | `onvif-proxy` | `proxy/onvif_proxy.py` (mode proxy)        | root, `NET_BIND_SERVICE` only, read-only root, `/tmp` tmpfs |
+| `cam-<name>-mirror` (`cams-<name>-mirror`) | `sentinel`  | `sentinel/sentinel.py`, with nft (and the webhook) | root, `NET_ADMIN` only, read-only root               |
+| `tools/compose.yml` `render`             | `render`      | `app.py render ARGS...`                    | any user, no network                                      |
+
+The image is the pinned upstream go2rtc image's files (Alpine, Python, ffmpeg; copied without its `VOLUME`, so no
+container gets a writable `/config`), plus `nft`, the Python packages (pinned by hash, wheels only), the patched
+go2rtc and the app in `/app`. `/app` also holds what the image is built from, which `app.py render` copies to
+`generated/image/` so compose can build it there. A `test` stage adds the lint and test tools (`just tools`);
+it is never published.
+
 ### go2rtc is built from source, with five patches
 
 Upstream go2rtc's ONVIF server advertises every stream as 1920x1080 at 30 fps and 8192 kbit/s,
@@ -781,17 +789,17 @@ with one line naming the file, never its value:
 secret FRONT_SOURCE_PASSWORD holds a character go2rtc's config cannot hold (" \, a control character such as a tab or an inner newline, or a Unicode space such as a no-break space); change it
 ```
 
-The published go2rtc image is built this way too, by the release workflow; nothing else in it comes
-prebuilt. `go2rtc/Dockerfile` clones go2rtc at tag v1.9.15,
+The published image is built this way too, by the release workflow; nothing else in its go2rtc comes
+prebuilt. The `go2rtc` stage of the `Dockerfile` clones go2rtc at tag v1.9.15,
 checks the full commit, applies every `go2rtc/*.patch` in sorted order (a patch that does not apply
 fails the build; a new patch is just a new file there), runs the patched packages' Go tests (a
 failing test fails the build), builds it with the pinned official Go image, and copies the
-binary into the pinned upstream go2rtc image (ffmpeg and the rest unchanged). `app.py render` copies
-`go2rtc/` next to the compose file, which pulls `ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p7`,
-or builds it under that name when it cannot be pulled. The licence and what the patch changes are in
-`go2rtc/NOTICE`.
+binary into the image, over the pinned upstream go2rtc image's files (ffmpeg and the rest unchanged).
+`app.py render` copies the image's sources to `generated/image/`, next to the compose file, which pulls
+`ghcr.io/lunacreatoris/moonie-cams:2.1.0`, or builds it under that name when it cannot be pulled. The licence and
+what the patches change are in `go2rtc/NOTICE`.
 
-`just go2rtc` builds the image (`just go2rtc linux/amd64` for an x86_64 host); `just onvif-check`
+`just image` builds the image (`just image linux/amd64` for an x86_64 host); `just onvif-check`
 builds it and checks GetProfiles: the env values with no client, then the stream's own size and
 frame rate while a client reads it, and the identity GetDeviceInformation and GetScopes announce.
 It also starts go2rtc through `check-secrets.sh`, under the image's own busybox shell, with a
@@ -833,6 +841,27 @@ GetSystemDateAndTime, GetCapabilities and GetServices stay open; loopback needs 
 - With macvlan, the Docker host itself cannot reach the copies (other machines can). Run the
   clients on another host, or add a macvlan shim interface on the host.
 - Keep the host clock right (NTP): ONVIF clients may check the camera time.
+- The image's resolver is musl's (Alpine): a camera source or webhook given by a host name needs a DNS
+  server that answers an AAAA query for an IPv4-only name with no record, not NXDOMAIN (any standard
+  server does). The `.local` (mDNS) names are not resolved.
+
+## Upgrade: 2.0 to 2.1 (one image)
+
+2.1.0 publishes one image, `ghcr.io/lunacreatoris/moonie-cams:2.1.0`, in place of the five of 2.0.0
+(`moonie-cams-go2rtc`, `-onvif-proxy`, `-sentinel`, `-webhook`, `-tools`), and the sentinels post to the webhook
+themselves. The copies, their addresses, ports, capabilities and checks are unchanged, and so is `cameras.yaml`.
+
+1. **Re-render**: `just render` (or `docker compose -f tools/compose.yml run --rm render`, which pulls the 2.1.0
+   image). Every service now names the one image and its role.
+2. **Webhook.** `CAMS_WEBHOOK_NETWORK` is gone (the render warns while `.env` still sets it): each sentinel posts
+   from its camera's network, which must reach the endpoint (see "Webhook support"). The `cams-webhook`
+   container and the `state` volume are gone too; `CAMS_WEBHOOK_URL`, `CAMS_WEBHOOK_ON_START` and
+   `secrets/CAMS_WEBHOOK_TOKEN` are read as before.
+3. **Pull and start**: `docker compose --env-file .env -f generated/compose.yml pull`, then `up -d
+   --remove-orphans` (`just up` does both): `--remove-orphans` removes the old webhook container. The old
+   `state` volume can be removed with `docker volume rm <project>_state`.
+4. **Clean up** (optional): the five old images (`docker image rm` them) and the old build folders in
+   `generated/` (`go2rtc/`, `proxy/`, `sentinel/`, `webhook/`; the render only adds `generated/image/`).
 
 ## Upgrade: output authentication
 

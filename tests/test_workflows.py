@@ -1,5 +1,5 @@
-"""The published images and the GitHub Actions workflows: every image has its build folder and the release publishes
-each one; every action is pinned by its full commit, least privilege, GITHUB_TOKEN only."""
+"""The published image and the GitHub Actions workflows: one image, built from the root, tagged with the release;
+every action is pinned by its full commit, least privilege, GITHUB_TOKEN only."""
 
 import re
 from pathlib import Path
@@ -22,31 +22,27 @@ def triggers(workflow: dict) -> dict:
     return workflow[True]
 
 
-def test_every_image_with_a_dockerfile_is_published_from_its_folder():
-    folders = {"."} | {path.parent.name for path in ROOT.glob("*/Dockerfile")}
-    assert set(app.PUBLISHED_IMAGES.values()) == folders
-    for ref in app.PUBLISHED_IMAGES:
-        assert re.fullmatch(r"ghcr\.io/lunacreatoris/moonie-cams-[a-z0-9-]+:[\w.-]+", ref), ref
-    names = [ref.rsplit(":", 1)[0] for ref in app.PUBLISHED_IMAGES]
-    assert len(set(names)) == len(names)
+def test_one_image_is_published_from_the_root():
+    # One Dockerfile in the repository, at the root, and one image
+    dockerfiles = [path for path in ROOT.rglob("Dockerfile") if ".worktrees" not in path.parts]
+    assert [path.relative_to(ROOT).as_posix() for path in dockerfiles] == ["Dockerfile"]
+    assert app.PUBLISHED_IMAGES == {app.IMAGE: "."}
+    assert app.IMAGE == f"{app.REGISTRY}/moonie-cams:{app.VERSION}"
 
 
-def test_only_the_tool_image_carries_the_release_version():
-    images = app.published_images()
-    assert {image["name"] for image in images if image["release"]} == {"moonie-cams-tools"}
-    assert app.TOOLS_IMAGE == f"{app.REGISTRY}/moonie-cams-tools:{app.VERSION}"
-    for image in images:
-        assert f"{image['image']}:{image['tag']}" in app.PUBLISHED_IMAGES
-        assert image["name"] == image["image"].rsplit("/", 1)[1]
+def test_the_image_carries_the_release_version():
+    assert app.published_images() == [
+        {"image": f"{app.REGISTRY}/moonie-cams", "name": "moonie-cams", "tag": app.VERSION, "context": "."}
+    ]
 
 
-def test_the_rendered_compose_names_the_published_images(tmp_path):
-    app.render(ROOT / "cameras.example.yaml", tmp_path, allow_placeholders=True)
+def test_the_rendered_compose_names_the_published_image(tmp_path):
+    app.render(ROOT / "cameras.example.yaml", tmp_path, allow_placeholders=True, env={"CAMS_WEBHOOK_URL": ""})
     compose = yaml.safe_load((tmp_path / "compose.yml").read_text(encoding="utf-8"))
-    used = {service["image"] for service in compose["services"].values()}
-    assert used and used <= set(app.PUBLISHED_IMAGES)
-    # Each service keeps its build folder, so compose builds what it cannot pull
-    assert all("build" in service for service in compose["services"].values())
+    services = compose["services"].values()
+    assert {service["image"] for service in services} == {app.IMAGE}
+    # Each service keeps the image's build folder, so compose builds what it cannot pull
+    assert {service["build"] for service in services} == {"./image"}
 
 
 def test_every_action_is_pinned_by_its_full_commit():
@@ -97,6 +93,8 @@ def test_the_release_builds_what_just_images_lists_for_both_platforms():
     assert "just images | tail -n 1" in text
     assert '{arch: "amd64", runner: "ubuntu-24.04"}' in text
     assert '{arch: "arm64", runner: "ubuntu-24.04-arm"}' in text
+    # The build context comes from `just images`: the repository root, where the one Dockerfile is
+    assert 'docker buildx build "$CONTEXT"' in text
     assert re.search(r"^images: tools$", JUSTFILE, re.MULTILINE)
     # The release notes link every published image
     for image in app.published_images():
@@ -105,6 +103,8 @@ def test_the_release_builds_what_just_images_lists_for_both_platforms():
 
 def test_a_published_tag_is_never_pushed_again():
     text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    # Every image carries the release's own tag: one already published fails the release, nothing is skipped
+    assert "skipped" not in text and ".release" not in text
     # Checked while picking the images to build, then again right before the tags are written
     assert 'bash .github/scripts/ghcr-tag-absent.sh "$image" "$tag"' in text
     assert 'bash .github/scripts/ghcr-tag-absent.sh "$IMAGE" "$TAG"' in text
@@ -127,3 +127,9 @@ def test_the_gate_lints_the_workflows():
     ci = re.search(r"^ci: (.*)$", JUSTFILE, re.MULTILINE).group(1).split()
     assert "lint-workflows" in ci
     assert re.search(r'^actionlint_image := "rhysd/actionlint:[0-9.]+@sha256:[0-9a-f]{64}"$', JUSTFILE, re.MULTILINE)
+
+
+def test_the_guide_states_this_version():
+    for lang in ("fr", "en"):
+        text = (ROOT / "wiki" / "guide" / lang / "index.md").read_text(encoding="utf-8")
+        assert f"\nstatus: Version {app.VERSION}\n" in text, lang

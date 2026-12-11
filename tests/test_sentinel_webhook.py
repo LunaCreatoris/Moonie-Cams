@@ -1,8 +1,7 @@
-"""The webhook service: reads the sentinels' state files and posts each change."""
+"""The sentinel's webhook support (sentinel/webhook.py): posts each state change of its camera."""
 
 import http.server
 import json
-import os
 import threading
 import urllib.error
 
@@ -15,256 +14,6 @@ TOKEN = "t0k3n-s3cr3t"
 
 def state(camera="cam", value="offline", since="2026-11-23T10:00:00Z"):
     return {"camera": camera, "state": value, "since": since, "source": "192.0.2.2:554"}
-
-
-def write(folder, data):
-    (folder / f"{data['camera']}.json").write_text(json.dumps(data), encoding="utf-8")
-
-
-BEFORE = "2026-11-23T09:59:59Z"
-AFTER = "2026-11-23T10:00:05Z"
-
-
-# Reading the state folder
-
-
-def test_read_states_reads_every_camera(tmp_path):
-    write(tmp_path, state("a"))
-    write(tmp_path, state("b", "online"))
-    assert webhook.read_states(tmp_path) == {"a": state("a"), "b": state("b", "online")}
-
-
-def test_read_states_skips_temporary_broken_and_foreign_files(tmp_path):
-    write(tmp_path, state("a"))
-    (tmp_path / ".a.json.tmp").write_text(json.dumps(state("a", "online")), encoding="utf-8")
-    (tmp_path / "broken.json").write_text("{", encoding="utf-8")
-    (tmp_path / "list.json").write_text("[]", encoding="utf-8")
-    (tmp_path / "odd.json").write_text(json.dumps(state("odd", "sleeping")), encoding="utf-8")
-    # A file must hold its own camera
-    (tmp_path / "other.json").write_text(json.dumps(state("a", "online")), encoding="utf-8")
-    (tmp_path / "notes.txt").write_text("x", encoding="utf-8")
-    assert webhook.read_states(tmp_path, log=lambda line: None) == {"a": state("a")}
-
-
-def test_read_states_of_a_missing_folder_is_empty(tmp_path):
-    assert webhook.read_states(tmp_path / "missing") == {}
-
-
-def read_with_logs(folder):
-    logs = []
-    return webhook.read_states(folder, log=logs.append), logs
-
-
-def test_a_deeply_nested_file_is_skipped_and_logged_by_name_only(tmp_path):
-    # json.loads raises RecursionError on it, which is no ValueError
-    (tmp_path / "deep.json").write_text("[" * 4000, encoding="utf-8")
-    write(tmp_path, state("a"))
-    states, logs = read_with_logs(tmp_path)
-    assert states == {"a": state("a")}
-    assert len(logs) == 1 and "deep.json" in logs[0] and "[[" not in logs[0]
-
-
-def test_an_oversized_file_is_skipped(tmp_path):
-    (tmp_path / "big.json").write_text(json.dumps({**state("big"), "pad": "x" * 5000}), encoding="utf-8")
-    states, logs = read_with_logs(tmp_path)
-    assert states == {}
-    assert len(logs) == 1 and "big.json" in logs[0] and "xxx" not in logs[0]
-
-
-def test_a_file_of_exactly_the_cap_is_read(tmp_path):
-    body = json.dumps(state("a"))
-    body += " " * (webhook.MAX_FILE - len(body))
-    (tmp_path / "a.json").write_text(body, encoding="utf-8")
-    assert webhook.read_states(tmp_path) == {"a": state("a")}
-
-
-@pytest.mark.skipif(not hasattr(os, "symlink"), reason="no symlinks on this platform")
-def test_a_symlink_is_never_followed(tmp_path):
-    target = tmp_path / "real"
-    target.mkdir()
-    write(target, state("a"))
-    (tmp_path / "a.json").symlink_to(target / "a.json")
-    states, logs = read_with_logs(tmp_path)
-    assert states == {}
-    assert len(logs) == 1 and "a.json" in logs[0]
-
-
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX only")
-def test_a_fifo_is_skipped_without_hanging(tmp_path):
-    os.mkfifo(tmp_path / "a.json")
-    result = []
-    reader = threading.Thread(target=lambda: result.append(read_with_logs(tmp_path)), daemon=True)
-    reader.start()
-    reader.join(5)
-    assert not reader.is_alive(), "reading a FIFO hung"
-    states, logs = result[0]
-    assert states == {}
-    assert len(logs) == 1 and "a.json" in logs[0]
-
-
-def test_a_folder_named_like_a_state_file_is_skipped(tmp_path):
-    (tmp_path / "a.json").mkdir()
-    states, logs = read_with_logs(tmp_path)
-    assert states == {} and len(logs) == 1
-
-
-def test_a_bad_file_is_logged_once_until_it_is_fixed(tmp_path):
-    logs, warned = [], set()
-    (tmp_path / "a.json").write_text("{", encoding="utf-8")
-    for _ in range(3):
-        webhook.read_states(tmp_path, log=logs.append, warned=warned)
-    assert len(logs) == 1
-    write(tmp_path, state("a"))
-    assert webhook.read_states(tmp_path, log=logs.append, warned=warned) == {"a": state("a")}
-    (tmp_path / "a.json").write_text("{", encoding="utf-8")
-    webhook.read_states(tmp_path, log=logs.append, warned=warned)
-    assert len(logs) == 2
-
-
-# The payload whitelist
-
-
-def test_clean_keeps_only_the_whitelisted_fields():
-    data = {**state(), "host": "spoofed", "extra": {"a": 1}}
-    assert webhook.clean(data, "cam") == state()
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        {"state": "sleeping"},
-        {"state": None},
-        {"since": 1700000000},
-        {"source": None},
-        {"since": "x" * 65},
-        {"source": "x" * 65},
-        {"camera": "other"},
-        {"since": float("nan")},
-    ],
-)
-def test_clean_refuses_a_bad_field(bad):
-    with pytest.raises(ValueError):
-        webhook.clean({**state(), **bad}, "cam")
-
-
-@pytest.mark.parametrize("missing", ["camera", "state", "since", "source"])
-def test_clean_refuses_a_missing_field(missing):
-    data = state()
-    del data[missing]
-    with pytest.raises(ValueError):
-        webhook.clean(data, "cam")
-
-
-def test_clean_refuses_what_is_not_an_object():
-    for data in ([], "cam", None, 1):
-        with pytest.raises(ValueError):
-            webhook.clean(data, "cam")
-
-
-def test_a_field_of_64_characters_is_kept():
-    data = state(since="x" * 64)
-    assert webhook.clean(data, "cam") == data
-
-
-def test_a_file_whose_camera_is_not_its_name_is_skipped_and_logged(tmp_path):
-    # Any sentinel can write any file of the shared volume: a file speaks for its own camera only
-    (tmp_path / "a.json").write_text(json.dumps(state("b", "online")), encoding="utf-8")
-    states, logs = read_with_logs(tmp_path)
-    assert states == {}
-    assert len(logs) == 1 and "a.json" in logs[0]
-
-
-# Change detection and start behaviour
-
-
-def watcher(on_start=False, limit=webhook.MAX_CAMERAS):
-    logs = []
-    return webhook.Watcher(on_start, limit=limit, log=logs.append), logs
-
-
-def test_a_change_is_sent_once():
-    watch, _ = watcher()
-    watch.last = {"cam": "online"}
-    assert watch.changes({"cam": state()}) == [state()]
-    assert watch.last == {"cam": "offline"}
-    assert watch.changes({"cam": state()}) == []
-
-
-def test_a_rewritten_file_with_the_same_state_is_not_sent():
-    # A sentinel that restarts (go2rtc restarted) writes its state again with a new since
-    watch, _ = watcher()
-    watch.last = {"cam": "offline"}
-    assert watch.changes({"cam": state(since="2026-11-23T11:00:00Z")}) == []
-
-
-@pytest.mark.parametrize("since", [BEFORE, AFTER, "yesterday"])
-def test_a_first_seen_camera_is_never_sent(since):
-    # Whatever its since: only the changes after the first sight are posted
-    watch, _ = watcher()
-    assert watch.changes({"cam": state(since=since)}) == []
-    assert watch.last == {"cam": "offline"}
-    assert watch.changes({"cam": state(value="online", since=AFTER)}) == [state(value="online", since=AFTER)]
-
-
-def test_on_start_sends_the_first_seen_states_too():
-    watch, _ = watcher(on_start=True)
-    assert watch.changes({"cam": state(since=BEFORE)}) == [state(since=BEFORE)]
-    # A camera that appears later is first seen too
-    assert watch.changes({"cam": state(since=BEFORE), "new": state("new")}) == [state("new")]
-
-
-def test_the_cameras_tracked_are_capped_and_logged_once():
-    watch, logs = watcher(on_start=True, limit=2)
-    states = {name: state(name) for name in ("a", "b", "c", "d")}
-    assert watch.changes(states) == [state("a"), state("b")]
-    assert watch.changes(states) == []
-    assert set(watch.last) == {"a", "b"}
-    assert len(logs) == 1 and "2" in logs[0]
-
-
-def test_the_cap_is_256_cameras():
-    assert webhook.MAX_CAMERAS == 256
-
-
-class Stop(BaseException):
-    pass
-
-
-def test_run_hands_each_change_to_its_mailbox():
-    reads = [{"cam": state(since=BEFORE)}, {"cam": state(value="online", since=AFTER)}]
-    sent = []
-
-    def sleep(seconds):
-        if not reads:
-            raise Stop
-
-    with pytest.raises(Stop):
-        webhook.run("/state", watcher()[0], sent.append, read=lambda folder, **kw: reads.pop(0), sleep=sleep)
-    assert sent == [state(value="online", since=AFTER)]
-
-
-def test_one_bad_poll_pass_never_kills_the_loop():
-    reads = [RuntimeError("boom"), {"cam": state()}, {"cam": state(value="online")}]
-    sent, logs = [], []
-
-    def read(folder, **kwargs):
-        item = reads.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    def sleep(seconds):
-        if not reads:
-            raise Stop
-
-    with pytest.raises(Stop):
-        webhook.run("/state", watcher()[0], sent.append, read=read, sleep=sleep, log=logs.append)
-    assert sent == [state(value="online")]
-    assert logs == ["poll failed: RuntimeError"]
-
-
-def test_polls_every_two_seconds():
-    assert webhook.POLL == 2
 
 
 # Payload, token and retries
@@ -546,7 +295,7 @@ def test_an_unreadable_token_turns_the_webhook_off(tmp_path):
     (tmp_path / "CAMS_WEBHOOK_TOKEN").mkdir()
     result, logs = settings(tmp_path)
     assert result is None
-    assert logs == ["webhook off: cannot read secrets/CAMS_WEBHOOK_TOKEN (it must be readable by uid 65534)"]
+    assert logs == ["webhook off: cannot read secrets/CAMS_WEBHOOK_TOKEN"]
 
 
 @pytest.mark.parametrize(
@@ -557,10 +306,134 @@ def test_on_start_is_off_unless_true(tmp_path, value, expected):
     assert result[2] is expected
 
 
-def test_main_idles_when_off(monkeypatch):
-    idled = []
-    monkeypatch.setattr(webhook.signal, "signal", lambda *a: None)
-    monkeypatch.setattr(webhook, "idle", lambda: idled.append(True))
-    monkeypatch.setattr(webhook, "log", lambda line: None)
-    assert webhook.main({"CAMS_WEBHOOK_URL": ""}) == 0
-    assert idled == [True]
+# The notifier: what the sentinel calls with each change
+
+
+def notifier(on_start=False, deliver=None):
+    sent = []
+
+    def record(url, data, host, token):
+        sent.append((url, data, host, token))
+        return True
+
+    note = webhook.Notifier(
+        "http://n8n:5678/webhook/abc",
+        TOKEN,
+        on_start,
+        "cam",
+        "192.0.2.2:554",
+        "moonie-cams",
+        deliver=deliver or record,
+        now=lambda: "2026-11-23T10:00:00Z",
+    )
+    return note, sent
+
+
+def test_the_first_state_is_only_remembered():
+    note, sent = notifier()
+    note(True)
+    note(False)
+    assert wait_for(lambda: sent)
+    assert [data["state"] for _, data, _, _ in sent] == ["offline"]
+    url, data, host, token = sent[0]
+    assert (url, host, token) == ("http://n8n:5678/webhook/abc", "moonie-cams", TOKEN)
+    assert data == state()
+
+
+def test_on_start_posts_the_first_state_too():
+    note, sent = notifier(on_start=True)
+    note(True)
+    assert wait_for(lambda: sent)
+    assert sent[0][1]["state"] == "online"
+
+
+def test_the_notifier_never_waits_for_the_endpoint():
+    # The sentinel's loop calls it: a stuck endpoint must not hold the call
+    release = threading.Event()
+    note, _ = notifier(on_start=True, deliver=lambda *args: release.wait(5))
+    started = threading.Event()
+    threading.Thread(target=lambda: (note(True), note(False), started.set()), daemon=True).start()
+    assert started.wait(1)
+    release.set()
+
+
+def test_no_url_gives_no_notifier(tmp_path):
+    for env in ({}, {"CAMS_WEBHOOK_URL": ""}, {"CAMS_WEBHOOK_URL": "  "}):
+        assert webhook.notifier(env, "cam", "192.0.2.2:554", log=lambda line: pytest.fail(line)) is None
+
+
+def test_a_bad_url_gives_no_notifier_and_says_so(tmp_path):
+    logs = []
+    assert webhook.notifier({"CAMS_WEBHOOK_URL": "ftp://x/y"}, "cam", "192.0.2.2:554", log=logs.append) is None
+    assert logs == ["webhook off: CAMS_WEBHOOK_URL must be an http:// or https:// URL"]
+
+
+def test_a_sentinel_posts_its_changes_to_a_real_endpoint(receiver, tmp_path):
+    # End to end: the sentinel's loop on scripted probes, the real notifier, a real HTTP endpoint
+    import sentinel
+
+    (tmp_path / "token").write_text(TOKEN + "\n", encoding="utf-8")
+    env = {"CAMS_WEBHOOK_URL": receiver, "WEBHOOK_HOST": "moonie-cams", "TOKEN_FILE": str(tmp_path / "token")}
+    note = webhook.notifier(env, "cam", "192.0.2.2:554", log=lambda line: None)
+    up, down = (True, {"192.0.2.2"}), (False, {"192.0.2.2"})
+    probes = [up, down, down, down, up, up]
+
+    class Stop(BaseException):
+        pass
+
+    def probe(host, port):
+        if not probes:
+            raise Stop
+        return probes.pop(0)
+
+    with pytest.raises(Stop):
+        sentinel.loop(
+            "192.0.2.2",
+            554,
+            554,
+            probe=probe,
+            reachable=lambda port: True,
+            apply=lambda online, addrs: None,
+            # Changes come seconds apart in real life; a newer pending state would replace an unsent one
+            sleep=lambda seconds: threading.Event().wait(0.2),
+            log=lambda line: None,
+            record=note,
+        )
+    assert wait_for(lambda: len(Receiver.seen) >= 2)
+    assert [body["state"] for _, _, body in Receiver.seen] == ["offline", "online"]
+    path, headers, body = Receiver.seen[0]
+    assert path == "/webhook/abc" and headers["Authorization"] == f"Bearer {TOKEN}"
+    assert set(body) == {"camera", "state", "since", "source", "host"}
+    assert (body["camera"], body["source"], body["host"]) == ("cam", "192.0.2.2:554", "moonie-cams")
+
+
+def test_an_endpoint_that_is_down_never_stops_the_sentinel(tmp_path):
+    import sentinel
+
+    # Nothing listens on this port: every post fails, the loop goes on and applies every change
+    env = {"CAMS_WEBHOOK_URL": "http://127.0.0.1:9/hook", "TOKEN_FILE": str(tmp_path / "none")}
+    note = webhook.notifier(env, "cam", "192.0.2.2:554", log=lambda line: None)
+    up, down = (True, {"192.0.2.2"}), (False, {"192.0.2.2"})
+    probes, applied = [up, down, down, down, up, up], []
+
+    class Stop(BaseException):
+        pass
+
+    def probe(host, port):
+        if not probes:
+            raise Stop
+        return probes.pop(0)
+
+    with pytest.raises(Stop):
+        sentinel.loop(
+            "192.0.2.2",
+            554,
+            554,
+            probe=probe,
+            reachable=lambda port: True,
+            apply=lambda online, addrs: applied.append(online),
+            sleep=lambda seconds: None,
+            log=lambda line: None,
+            record=note,
+        )
+    assert applied == [True, False, True]

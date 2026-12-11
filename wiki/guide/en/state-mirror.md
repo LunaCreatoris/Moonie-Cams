@@ -39,8 +39,9 @@ again and brings it up to date.
 
 ## An alert on each change {#webhook}
 
-The optional `cams-webhook` service (container `<project>-cams-webhook-1`, `moonie-cams-cams-webhook-1` by default)
-sends a JSON POST to the HTTP address of your choice each time a camera goes offline or comes back online. Its setup is in the
+With `CAMS_WEBHOOK_URL` set in `.env`, each camera's sentinel sends a JSON POST itself to the HTTP address of your
+choice each time its camera goes offline or comes back online. It sends it from the camera's network: that address must
+be reachable from there. Its setup is in the
 [Webhook support](https://github.com/LunaCreatoris/Moonie-Cams/blob/main/README.md#webhook-support) section of the
 README.
 

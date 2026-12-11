@@ -1,7 +1,7 @@
 ---
 title: Moonie Cams
 description: Cams translates and copies your cameras' streams.
-status: Version 2.0.0
+status: Version 2.1.0
 github: https://github.com/LunaCreatoris/Moonie-Cams
 order: 4
 ---
