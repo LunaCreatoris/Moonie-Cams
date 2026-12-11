@@ -46,9 +46,16 @@ announce the ONVIF_NAME, ONVIF_MANUFACTURER, ONVIF_MODEL and ONVIF_LOCATION
 environment variables instead of the original "go2rtc" identity (unchanged when
 they are not set), with scope values URL-escaped and device fields XML-escaped.
 
+output-auth.patch modifies go2rtc: the API account (api.username and
+api.password) is accepted as HTTP Basic or HTTP Digest, and the ONVIF server
+checks it itself, as a WS-Security UsernameToken or HTTP Digest or Basic,
+leaving the calls the ONVIF Core Specification opens to anyone (PRE_AUTH)
+open, and answering any other call without it with a 401 and a NotAuthorized
+fault.
+
 check-secrets.sh, run before go2rtc by the image's entrypoint, is not part of
 go2rtc: it exports each credential file KEY percent-encoded as KEY_URL, and
 refuses one holding a character that breaks go2rtc's config text.
 
-All four patches are under the same MIT licence. check-secrets.sh is under
+All five patches are under the same MIT licence. check-secrets.sh is under
 AGPL-3.0-or-later, like the rest of the repository.

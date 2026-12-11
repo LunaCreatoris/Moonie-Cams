@@ -17,6 +17,26 @@ camera and its clients except go2rtc.
 - Reconnects on its own when the source drops.
 - No recording, no storage.
 
+## Security: what a copy asks for
+
+- **Every output asks for the copy's account**, on by default: RTSP, ONVIF, MJPEG, HLS, WebRTC
+  signalling and the snapshot. The account is user `cams` (or `output_user`) with the password in
+  `secrets/<NAME>_OUTPUT_PASSWORD`; in proxy mode it is the real camera's own account. HTTP
+  outputs take it as HTTP Basic or Digest, ONVIF as a WS-Security UsernameToken or HTTP Digest,
+  as ONVIF clients send it.
+- **What a LAN visitor still sees without it:** that the copy exists (its address, MAC, open ports,
+  ping), the ONVIF calls the ONVIF Core Specification opens to anyone (GetSystemDateAndTime,
+  GetCapabilities, GetServices, GetServiceCapabilities, GetHostname, GetWsdlUrl,
+  GetEndpointReference: the clock, the service addresses, the host name `cams-<name>`), and the
+  401 challenges. No picture, no stream URI, no profile, no identity.
+- **Plain HTTP and RTSP:** nothing is encrypted. Someone who can sniff the LAN sees the streams
+  and can attack the Digest and WS-Security hashes offline: use a strong password, and keep the
+  copies on a camera VLAN.
+- `output_auth: false` on a camera opens ONVIF and its HTTP outputs to the LAN again (RTSP keeps
+  its account), for a client that cannot log in; `just render` warns for each such camera.
+
+Upgrading an install from before output authentication: see "Upgrade: output authentication".
+
 A step-by-step guide, from the first camera to adding it to an ONVIF client, is in
 [`wiki/guide/en/index.md`](wiki/guide/en/index.md) (also [in French](wiki/guide/fr/index.md)).
 
@@ -38,8 +58,10 @@ A step-by-step guide, from the first camera to adding it to an ONVIF client, is 
    built"; only `"`, `\`, control characters and Unicode spaces are refused):
    - `secrets/<NAME>_SOURCE_PASSWORD` (or whatever `${KEY}` the source URL uses): the password
      go2rtc gives the real camera (the camera's own account);
-   - `secrets/<NAME>_OUTPUT_PASSWORD`: the password of the copy's own RTSP account (user `cams`
-     unless `output_user` says otherwise), which the clients give the copy.
+   - `secrets/<NAME>_OUTPUT_PASSWORD`: the password of the copy's own account (user `cams`
+     unless `output_user` says otherwise), which every client gives the copy: RTSP, ONVIF, MJPEG,
+     HLS, WebRTC and the snapshot. Every camera with an output needs it (not a proxied one, which
+     uses the camera's account).
 4. Optional: to be told when a camera goes down or comes back, see "Webhook support".
 5. Render and start, one of two ways below. No image is published on any registry: compose builds
    every image from this repository on the Docker host, and the first build of the patched go2rtc
@@ -140,7 +162,8 @@ Optional keys:
 | Key           | Default                          | What it does                                             |
 |---------------|----------------------------------|----------------------------------------------------------|
 | `mac`         | a stable one derived from the name | the copy's MAC on the LAN                              |
-| `output_user` | `cams`                           | user of the copy's RTSP account                          |
+| `output_user` | `cams`                           | user of the copy's account, asked by every output        |
+| `output_auth` | `true`                           | `false` opens ONVIF, MJPEG, HLS, WebRTC and the snapshot to the LAN (RTSP keeps its account); `just render` warns. Only for a client that cannot log in |
 | `rtmp_target` | none                             | the URL the `rtmp` output pushes to, `${KEY}` allowed    |
 | `ports`       | none                             | `{http, rtsp}` host ports, for a camera without `ip`     |
 | `fps`         | `10` when transcoded             | 1 to 60: the H.264 encoder's frame rate (keyframe every 2 s) and the advertised one |
@@ -196,7 +219,7 @@ cameras:
 
 Every RTSP client reads `rtsp://cams:<password>@198.51.100.54:554/c200` (one RTSP
 output, any number of clients), and a browser reads
-`http://198.51.100.54/api/stream.mjpeg?src=c200_mjpeg`.
+`http://198.51.100.54/api/stream.mjpeg?src=c200_mjpeg` with the same account (it asks for it).
 
 What each output gets:
 
@@ -381,17 +404,22 @@ each once, with the token header.
 
 ## Outputs of one copy
 
-| Output  | Where                                        | Auth                   |
-|---------|----------------------------------------------|------------------------|
-| ONVIF   | `http://<ip>/onvif/device_service` (port 80) | none (see limits)      |
-| RTSP    | `rtsp://<ip>:554/<name>` (and `<name>_sub`)  | the copy's RTSP account |
-| MJPEG   | `http://<ip>/api/stream.mjpeg?src=<name>`    | none                   |
-| HLS     | `http://<ip>/api/stream.m3u8?src=<name>`     | none                   |
-| WebRTC  | `http://<ip>/api/webrtc?src=<name>`, port 8555 | none                 |
-| RTMP    | pushed to `rtmp_target`                      | the target's           |
+| Output   | Where                                          | Auth                                         |
+|----------|------------------------------------------------|----------------------------------------------|
+| ONVIF    | `http://<ip>/onvif/device_service` (port 80)   | the copy's account: WS-Security or HTTP Digest/Basic; PRE_AUTH calls open |
+| RTSP     | `rtsp://<ip>:554/<name>` (and `<name>_sub`)    | the copy's account                           |
+| MJPEG    | `http://<ip>/api/stream.mjpeg?src=<name>`      | the copy's account, HTTP Basic or Digest     |
+| HLS      | `http://<ip>/api/stream.m3u8?src=<name>`       | the copy's account, HTTP Basic or Digest     |
+| WebRTC   | `http://<ip>/api/webrtc?src=<name>`, port 8555 | the copy's account on the signalling (HTTP Basic or Digest); media only after it |
+| Snapshot | `http://<ip>/api/frame.jpeg?src=<name>`        | the copy's account, HTTP Basic or Digest     |
+| RTMP     | pushed to `rtmp_target`                        | the target's                                 |
 
-Only the go2rtc API paths the outputs need are enabled: the web UI, config editing and the stream
-list (which would show source URLs) are switched off.
+The copy's account is user `cams` (or `output_user`) and `secrets/<NAME>_OUTPUT_PASSWORD`, the
+camera's own account in proxy mode. A client gives it in the URL where it has no other field
+(`http://cams:<password>@<ip>/api/stream.mjpeg?src=<name>`). Only the go2rtc API paths the outputs
+need are enabled: the web UI, config editing and the stream list (which would show source URLs) are
+switched off. A copy-mode camera's `/api/health` asks for the account too when it is public; the
+container's own healthcheck reads it on loopback, which needs none.
 
 ## Proxy mode: a full copy of a Tapo (PTZ, events)
 
@@ -422,10 +450,23 @@ else, and the proxy checks it again when it starts. `ptz_hold` is a number of se
 most 600. `proxy_log` is one of `all`, `writes` or `off` (see "Proxy log"); left out, compose
 sets nothing and the proxy's default, `writes`, applies.
 
-- **One account.** Clients give the copy the Tapo's camera account, for ONVIF and RTSP alike: the
-  proxy passes the WS-Security header (in the SOAP Header) and any HTTP digest headers through,
-  and go2rtc's RTSP server takes the account of the `source` URL. `output_user` and
-  `<NAME>_OUTPUT_PASSWORD` are not used in this mode.
+- **One account.** Clients give the copy the Tapo's camera account, for ONVIF, RTSP and go2rtc's
+  HTTP outputs alike: the proxy passes the WS-Security header (in the SOAP Header) and any HTTP
+  digest headers through, and go2rtc's RTSP server and API take the account of the `source` URL.
+  `output_user` and `<NAME>_OUTPUT_PASSWORD` are not used in this mode.
+- **Checked by the proxy first.** The proxy does not trust the camera to refuse a client without
+  the account: it checks every call itself (the password comes from the `source` URL's secret
+  file, mounted read-only), and only then relays it. It accepts a WS-Security UsernameToken
+  (PasswordDigest or PasswordText; when the request has one, it decides), else HTTP Digest
+  (computed on the camera's own challenge: the proxy checks the response and that its `uri` is
+  the path requested, the camera checks its nonce) or Basic. The PRE_AUTH calls of the ONVIF Core
+  Specification (GetSystemDateAndTime, GetCapabilities, GetServices, GetServiceCapabilities,
+  GetHostname, GetWsdlUrl, GetEndpointReference) stay open, when the Body holds that one call and
+  every action header names one too. Any other call without the account never reaches the camera:
+  it gets HTTP 401 and a `ter:NotAuthorized` fault, with the camera's own HTTP challenge when it
+  has one (the proxy asks the camera for it with a fixed GetDeviceInformation, never the client's
+  call). Wrong credentials, or two tokens in one request, get the same 401. It runs before the PTZ
+  arbitration, so a call without the account takes no hold.
 - **What reaches the Tapo.** Not the client's bytes, but the request tree the proxy checked,
   serialized again in UTF-8 with no XML declaration, as clients send it (with its Content-Length and
   `charset=utf-8`): comments are dropped and
@@ -542,7 +583,8 @@ The fields, separated by one space:
    - `refused:<reason>`: never reached the camera; the reason is `write` (not a read, PTZ command
      or event call), `camera-command` (a Device command or Subscribe, nested ones included),
      `action` (an ambiguous action header), `action-without-body`, `not-xml`, `doctype`, `entity`,
-     `not-soap`, `empty-body`, `not-onvif`, `host` (a malformed Host header) or `too-large`;
+     `not-soap`, `empty-body`, `not-onvif`, `host` (a malformed Host header), `too-large`,
+     `no-auth` (no credentials on a call that needs them) or `auth` (wrong or ambiguous ones);
    - `ptz-claim`: a PTZ command that takes the hold, `ptz-hold`: one from the holder, that keeps it
      (a PTZ command the camera does not accept is only `relayed`, and takes nothing);
    - `ptz-busy:holder=<ip>,left=<seconds>s`: refused because another client holds PTZ (`-` for
@@ -607,8 +649,9 @@ stay, as long as it never opens RTSP on it: it would take the camera's only sess
 
 1. Add the copy as an ONVIF camera by its IP (ONVIF on port 80). Without WS-Discovery, it may not
    show up in the client's search on its own.
-2. Give the copy's RTSP account: user `cams` (or `output_user`), password from
-   `secrets/<NAME>_OUTPUT_PASSWORD`.
+2. Give the copy's account: user `cams` (or `output_user`), password from
+   `secrets/<NAME>_OUTPUT_PASSWORD`. The copy asks for it on ONVIF (WS-Security or HTTP Digest)
+   as well as RTSP, so the client must keep it for both.
 3. The copy announces itself after its container, `cams-<name>` (manufacturer `Moonie-Cams`, model
    `Cams`), the name `docker ps` and `just logs` show.
 4. Each go2rtc stream is one ONVIF profile, so `source_sub` gives the client a low-quality stream.
@@ -625,7 +668,7 @@ stream). A plain copy carries no pan-tilt and no events: use `mode: proxy` for t
 
 ## How it is built
 
-### go2rtc is built from source, with four patches
+### go2rtc is built from source, with five patches
 
 Upstream go2rtc's ONVIF server advertises every stream as 1920x1080 at 30 fps and 8192 kbit/s,
 whatever the stream really is. A client shows those values, and may size its storage from them.
@@ -664,6 +707,20 @@ to the camera's `location` (none by default). The serial number stays upstream's
 client reached, unique per copy since each copy has its own IP, which clients use to tell cameras apart. A
 proxied copy (`mode: proxy`) gets none of this: it relays the real camera's own identity.
 
+`go2rtc/output-auth.patch` makes go2rtc ask for the copy's account in a way every client can
+give it. Upstream's `api.username` only knows HTTP Basic, on every path, the ONVIF server's
+included, which ONVIF clients do not send. With the patch the API takes HTTP Basic or HTTP Digest
+(RFC 7616, MD5, `qop=auth`; the nonce is the issue time with an HMAC under a key drawn at start,
+valid 10 minutes, then the client is challenged again with `stale=true`; the response's `uri` must
+be the path requested), and the 401 challenges with Digest, then Basic. A request the router would
+serve with the ONVIF server is left to it: the ONVIF server checks the same account as a
+WS-Security UsernameToken in the SOAP Header (PasswordDigest or PasswordText; more than one token
+is refused) or HTTP Digest or Basic, keeps the ONVIF Core PRE_AUTH calls open, and answers any
+other call with HTTP 401, the same challenge and a `ter:NotAuthorized` SOAP fault. Loopback
+clients (the container's healthcheck, its own ffmpeg) need no account, as upstream. Without
+`api.username` (`output_auth: false`) nothing changes. A token's `Created` time is not checked:
+clients' clocks drift, and over plain HTTP a token is no more secret than the answer it guards.
+
 The image starts go2rtc through `go2rtc/check-secrets.sh` (between upstream's `tini` and its
 command, which are kept). The secret files hold the raw passwords. For every file `KEY` of
 `$CREDENTIALS_DIRECTORY` the script exports `KEY_URL`: the value (trimmed of surrounding
@@ -693,7 +750,7 @@ checks the full commit, applies every `go2rtc/*.patch` in sorted order (a patch 
 fails the build; a new patch is just a new file there), runs the patched packages' Go tests (a
 failing test fails the build), builds it with the pinned official Go image, and copies the
 binary into the pinned upstream go2rtc image (ffmpeg and the rest unchanged). `app.py render` copies
-`go2rtc/` next to the compose file, which builds it as `moonie-cams-go2rtc:1.9.15-p6`. The licence
+`go2rtc/` next to the compose file, which builds it as `moonie-cams-go2rtc:1.9.15-p7`. The licence
 and what the patch changes are in `go2rtc/NOTICE`.
 
 `just go2rtc` builds the image (`just go2rtc linux/amd64` for an x86_64 host); `just onvif-check`
@@ -704,7 +761,11 @@ secret holding `"` and one holding a no-break space (both refused), then with a 
 proves a camera password holding `@ ^ : /` and UTF-8 reaches a second go2rtc playing the
 camera through `${KEY_URL}`, while a wrong one gets no frame. It then tries to hijack the stream and
 to make go2rtc dial `192.0.2.1` through the API, and checks each attempt is refused and the stream
-is unchanged.
+is unchanged. Last, a copy with the account set, reached at its own address: the snapshot, MJPEG
+and HLS answer 401 without it or with a wrong one, and the snapshot comes with Basic and with
+Digest; ONVIF GetProfiles answers 401 NotAuthorized without it, 200 with a WS-Security digest built
+as python-onvif-zeep builds it, 401 with a wrong one, and GetStreamUri 200 with HTTP Digest, while
+GetSystemDateAndTime, GetCapabilities and GetServices stay open; loopback needs no account.
 
 ## Known limits
 
@@ -725,12 +786,36 @@ is unchanged.
   ARP for its address; nothing above ARP answers.
 - One go2rtc container and one LAN IP per camera a client adds (a client may identify a camera by
   its address; UniFi Protect does).
-- go2rtc's ONVIF server does not check credentials; the RTSP stream it points to does. It
-  answers `SystemReboot` with an `ActionNotSupported` fault and never restarts
-  (`go2rtc/onvif-profile.patch`; upstream exits the whole copy a second later).
+- go2rtc's ONVIF server answers `SystemReboot` with an `ActionNotSupported` fault and never
+  restarts (`go2rtc/onvif-profile.patch`; upstream exits the whole copy a second later).
+- Output authentication does not encrypt anything, and does not stop replay: a Digest nonce is
+  valid 10 minutes and a WS-Security token's time is not checked.
 - With macvlan, the Docker host itself cannot reach the copies (other machines can). Run the
   clients on another host, or add a macvlan shim interface on the host.
 - Keep the host clock right (NTP): ONVIF clients may check the camera time.
+
+## Upgrade: output authentication
+
+Copies rendered before output authentication answered ONVIF and every HTTP output with no
+account. After the upgrade every output asks for it, so check each client before `just up` (or
+the render and `docker compose up` of the deployment without just):
+
+1. **Secrets.** Every camera with an output needs `secrets/<NAME>_OUTPUT_PASSWORD`, also one with
+   only MJPEG, HLS or WebRTC outputs (until now only RTSP and ONVIF needed it). Docker Compose
+   refuses to start a copy whose secret file is missing. A proxied camera needs nothing new.
+2. **ONVIF clients (NVRs, Home Assistant's ONVIF integration, ONVIF Device Manager).** Most
+   already send the account they were given for RTSP, which is the same one: nothing to do. A
+   client that was added with no password, or another one, now gets `401 NotAuthorized`: edit the
+   camera in that client and enter user `cams` (or `output_user`) and the
+   `<NAME>_OUTPUT_PASSWORD` password (in proxy mode, the camera's own account), or remove the
+   camera and add it again with them. In Home Assistant: Settings > Devices & services > ONVIF >
+   the camera > Reconfigure.
+3. **MJPEG, HLS, WebRTC and snapshot clients** (a browser, a dashboard card, a recorder) must give
+   the account: in the client's user and password fields, or in the URL
+   (`http://cams:<password>@<ip>/api/stream.mjpeg?src=<name>`).
+4. **A client that cannot log in at all** (an `<img>` tag on a kiosk page): set
+   `output_auth: false` on that camera only, and keep it on a network only trusted hosts reach.
+   `just render` warns about it each time.
 
 ## Licence
 

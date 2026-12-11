@@ -30,7 +30,8 @@ REQUEST = (
     "<soap-env:Header><wsse:Security"
     ' xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">'
     "<wsse:UsernameToken><wsse:Username>cams</wsse:Username>"
-    "<wsse:Password>c2VjcmV0ZGlnZXN0</wsse:Password><wsse:Nonce>bm9uY2U=</wsse:Nonce>"
+    '<wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0'
+    '#PasswordDigest">c2VjcmV0ZGlnZXN0</wsse:Password><wsse:Nonce>bm9uY2U=</wsse:Nonce>'
     "<wsu:Created xmlns:wsu='http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd'>"
     "2026-01-01T00:00:00Z</wsu:Created></wsse:UsernameToken></wsse:Security></soap-env:Header>"
     "<soap-env:Body>{}</soap-env:Body></soap-env:Envelope>"
@@ -620,6 +621,8 @@ ENV = {
     "COPY_MAC": COPY_MAC,
     "COPY_HOSTNAME": "cams-c210",
     "PTZ_HOLD": "7.5",
+    "ONVIF_USER": "cams",
+    "ONVIF_PASSWORD": "secret",
 }
 
 

@@ -1,0 +1,800 @@
+Output authentication for go2rtc v1.9.15 (7c05066), applied after the other patches (it changes
+internal/onvif/onvif.go after onvif-profile.patch). Upstream asks for api.username/password with
+HTTP Basic on every API path, the ONVIF server's included, so ONVIF clients, which authenticate
+with WS-Security UsernameToken or HTTP Digest, could not add the camera. This patch:
+- moves the API check to internal/api/auth.go and accepts HTTP Basic or HTTP Digest (RFC 7616,
+  MD5, qop=auth, a stateless HMAC nonce valid 10 minutes, its uri bound to the request); a 401
+  challenges with Digest, then Basic;
+- leaves the request the mux would serve with the /onvif/ pattern to the ONVIF server, which
+  checks the same account itself: a WS-Security UsernameToken in the SOAP Header (PasswordDigest
+  or PasswordText), or HTTP Digest or Basic. The PRE_AUTH calls of the ONVIF Core Specification
+  (GetSystemDateAndTime, GetWsdlUrl, GetServices, GetServiceCapabilities, GetCapabilities,
+  GetHostname, GetEndpointReference) stay open, as the spec asks. Anything else without valid
+  credentials gets HTTP 401, a Digest and Basic challenge and a ter:NotAuthorized SOAP fault;
+- checks the account before it reads the operation, so an empty first POST (how a Digest
+  client asks for its challenge) gets the 401, not a 400;
+- keeps upstream's rule that loopback clients need no account unless api.local_auth is set.
+Without api.username nothing changes. Comes with its own tests
+(go test ./internal/api/ ./internal/onvif/ ./pkg/onvif/).
+
+diff --git a/internal/api/api.go b/internal/api/api.go
+index dfb6511..63e3794 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -209,21 +209,6 @@ func isLoopback(remoteAddr string) bool {
+ 	return strings.HasPrefix(remoteAddr, "127.") || strings.HasPrefix(remoteAddr, "[::1]") || remoteAddr == "@"
+ }
+ 
+-func middlewareAuth(username, password string, localAuth bool, next http.Handler) http.Handler {
+-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		if localAuth || !isLoopback(r.RemoteAddr) {
+-			user, pass, ok := r.BasicAuth()
+-			if !ok || user != username || pass != password {
+-				w.Header().Set("Www-Authenticate", `Basic realm="go2rtc"`)
+-				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+-				return
+-			}
+-		}
+-
+-		next.ServeHTTP(w, r)
+-	})
+-}
+-
+ func middlewareCORS(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		w.Header().Set("Access-Control-Allow-Origin", "*")
+diff --git a/internal/api/auth.go b/internal/api/auth.go
+new file mode 100644
+index 0000000..f89ec74
+--- /dev/null
++++ b/internal/api/auth.go
+@@ -0,0 +1,236 @@
++package api
++
++import (
++	"crypto/hmac"
++	"crypto/md5"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/subtle"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"net/http"
++	"strings"
++	"time"
++)
++
++// The account every client of the API gives (api.username and api.password), checked with
++// HTTP Basic or HTTP Digest (RFC 7616, MD5, qop=auth). ONVIF also takes WS-Security
++// UsernameToken, checked by internal/onvif with CheckPassword and Account.
++
++// Realm of both challenges; a Digest response covers it.
++const AuthRealm = "go2rtc"
++
++// How long a Digest nonce stays valid; a client that sends an older one gets a fresh
++// challenge marked stale=true and retries on its own.
++const DigestNonceLifetime = 10 * time.Minute
++
++// The path the ONVIF server is registered on: it checks the account itself, since ONVIF
++// clients authenticate with WS-Security in the SOAP Header and some calls are open by spec.
++const onvifPattern = "/onvif/"
++
++var (
++	authUser, authPass string
++	authLocal          bool
++	nonceKey           = randomKey()
++	now                = time.Now
++)
++
++func randomKey() []byte {
++	key := make([]byte, 32)
++	if _, err := rand.Read(key); err != nil {
++		panic(err)
++	}
++	return key
++}
++
++// SetAccount sets the account the API asks for; an empty user turns authentication off.
++// localAuth also asks it of loopback clients (the container itself).
++func SetAccount(user, pass string, localAuth bool) {
++	authUser, authPass, authLocal = user, pass, localAuth
++}
++
++// Account is the configured user and password ("" when authentication is off).
++func Account() (string, string) {
++	return authUser, authPass
++}
++
++// AuthRequired is true when this request must carry the account: authentication is on, and
++// the client is not on loopback (unless local_auth is set).
++func AuthRequired(r *http.Request) bool {
++	return authUser != "" && (authLocal || !isLoopback(r.RemoteAddr))
++}
++
++func equal(a, b string) bool {
++	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
++}
++
++// CheckPassword compares a user and password with the account, in constant time.
++func CheckPassword(user, pass string) bool {
++	return authUser != "" && equal(user, authUser) && equal(pass, authPass)
++}
++
++// CheckHTTP is true when the request's Authorization header carries the account, as Basic
++// or as a Digest response to a nonce this server gave less than DigestNonceLifetime ago.
++// stale is true for a correct Digest response to an expired nonce.
++func CheckHTTP(r *http.Request) (ok, stale bool) {
++	header := r.Header.Get("Authorization")
++	scheme, rest, _ := strings.Cut(header, " ")
++	switch strings.ToLower(scheme) {
++	case "basic":
++		user, pass, found := r.BasicAuth()
++		return found && CheckPassword(user, pass), false
++	case "digest":
++		return checkDigest(r.Method, parseDigest(rest))
++	}
++	return false, false
++}
++
++// Challenge writes the WWW-Authenticate headers of a 401: Digest first (clients pick the
++// first scheme they support), then Basic.
++func Challenge(w http.ResponseWriter, stale bool) {
++	digest := `Digest realm="` + AuthRealm + `", qop="auth", algorithm=MD5, nonce="` + newNonce() + `"`
++	if stale {
++		digest += ", stale=true"
++	}
++	w.Header().Add("WWW-Authenticate", digest)
++	w.Header().Add("WWW-Authenticate", `Basic realm="`+AuthRealm+`"`)
++}
++
++// A nonce is its issue time and an HMAC of it under a key drawn at start: no state is kept,
++// and a nonce from before a restart is refused (the client is challenged again).
++func newNonce() string {
++	return nonceAt(now())
++}
++
++func nonceAt(t time.Time) string {
++	stamp := make([]byte, 8)
++	binary.BigEndian.PutUint64(stamp, uint64(t.UnixNano()))
++	mac := hmac.New(sha256.New, nonceKey)
++	mac.Write(stamp)
++	return base64.RawURLEncoding.EncodeToString(append(stamp, mac.Sum(nil)[:16]...))
++}
++
++// nonceState: whether this server issued the nonce, and whether it is still fresh.
++func nonceState(nonce string) (issued, fresh bool) {
++	raw, err := base64.RawURLEncoding.DecodeString(nonce)
++	if err != nil || len(raw) != 24 {
++		return false, false
++	}
++	mac := hmac.New(sha256.New, nonceKey)
++	mac.Write(raw[:8])
++	if !hmac.Equal(raw[8:], mac.Sum(nil)[:16]) {
++		return false, false
++	}
++	issuedAt := time.Unix(0, int64(binary.BigEndian.Uint64(raw[:8])))
++	age := now().Sub(issuedAt)
++	return true, age >= -time.Minute && age <= DigestNonceLifetime
++}
++
++// parseDigest reads the parameters of a Digest Authorization header (quoted or not).
++// A parameter given twice makes the header invalid (an empty map).
++func parseDigest(s string) map[string]string {
++	params := map[string]string{}
++	for {
++		s = strings.TrimLeft(s, " \t,")
++		if s == "" {
++			return params
++		}
++		key, rest, found := strings.Cut(s, "=")
++		if !found {
++			return map[string]string{}
++		}
++		key = strings.ToLower(strings.TrimSpace(key))
++		var value string
++		if strings.HasPrefix(rest, `"`) {
++			var b strings.Builder
++			i := 1
++			for ; i < len(rest) && rest[i] != '"'; i++ {
++				if rest[i] == '\\' && i+1 < len(rest) {
++					i++
++				}
++				b.WriteByte(rest[i])
++			}
++			if i >= len(rest) {
++				return map[string]string{}
++			}
++			value, s = b.String(), rest[i+1:]
++		} else {
++			value, s, _ = strings.Cut(rest, ",")
++			value = strings.TrimSpace(value)
++		}
++		if _, dup := params[key]; dup {
++			return map[string]string{}
++		}
++		params[key] = value
++	}
++}
++
++func md5hex(s string) string {
++	sum := md5.Sum([]byte(s))
++	return hex.EncodeToString(sum[:])
++}
++
++func checkDigest(method string, p map[string]string) (ok, stale bool) {
++	if authUser == "" || p["realm"] != AuthRealm || p["uri"] == "" || p["response"] == "" {
++		return false, false
++	}
++	if alg := p["algorithm"]; alg != "" && !strings.EqualFold(alg, "MD5") {
++		return false, false
++	}
++	if p["qop"] != "auth" || p["nc"] == "" || p["cnonce"] == "" {
++		return false, false
++	}
++	issued, fresh := nonceState(p["nonce"])
++	if !issued {
++		return false, false
++	}
++	ha1 := md5hex(authUser + ":" + AuthRealm + ":" + authPass)
++	ha2 := md5hex(method + ":" + p["uri"])
++	want := md5hex(ha1 + ":" + p["nonce"] + ":" + p["nc"] + ":" + p["cnonce"] + ":auth:" + ha2)
++	if !equal(p["username"], authUser) || !equal(strings.ToLower(p["response"]), want) {
++		return false, false
++	}
++	return fresh, !fresh
++}
++
++// digestURIMatches: the uri a Digest response covers must be the one requested, so a
++// response seen on one path cannot open another.
++func digestURIMatches(r *http.Request) bool {
++	scheme, rest, _ := strings.Cut(r.Header.Get("Authorization"), " ")
++	if !strings.EqualFold(scheme, "digest") {
++		return true
++	}
++	return parseDigest(rest)["uri"] == r.RequestURI
++}
++
++// Authorized is CheckHTTP plus the Digest uri check; it is what the middleware and the ONVIF
++// server ask.
++func Authorized(r *http.Request) (ok, stale bool) {
++	ok, stale = CheckHTTP(r)
++	if (ok || stale) && !digestURIMatches(r) {
++		return false, false
++	}
++	return ok, stale
++}
++
++func middlewareAuth(username, password string, localAuth bool, next http.Handler) http.Handler {
++	SetAccount(username, password, localAuth)
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		// The ONVIF server checks the account itself (WS-Security, open calls). The pattern is
++		// the one the mux will serve this request with, so no path trick can reach another
++		// handler unchecked.
++		if _, pattern := http.DefaultServeMux.Handler(r); pattern == onvifPattern {
++			next.ServeHTTP(w, r)
++			return
++		}
++		if AuthRequired(r) {
++			if ok, stale := Authorized(r); !ok {
++				Challenge(w, stale)
++				http.Error(w, "Unauthorized", http.StatusUnauthorized)
++				return
++			}
++		}
++		next.ServeHTTP(w, r)
++	})
++}
+diff --git a/internal/api/auth_test.go b/internal/api/auth_test.go
+new file mode 100644
+index 0000000..c5faff8
+--- /dev/null
++++ b/internal/api/auth_test.go
+@@ -0,0 +1,147 @@
++package api
++
++import (
++	"crypto/md5"
++	"encoding/hex"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func md5s(s string) string {
++	sum := md5.Sum([]byte(s))
++	return hex.EncodeToString(sum[:])
++}
++
++// digestHeader answers a challenge as RFC 7616 clients do (computed here, independently).
++func digestHeader(user, pass, method, uri, nonce string) string {
++	ha1 := md5s(user + ":go2rtc:" + pass)
++	ha2 := md5s(method + ":" + uri)
++	resp := md5s(ha1 + ":" + nonce + ":00000001:abcdef:auth:" + ha2)
++	return fmt.Sprintf(`Digest username="%s", realm="go2rtc", nonce="%s", uri="%s", qop=auth, nc=00000001, cnonce="abcdef", response="%s", algorithm=MD5`,
++		user, nonce, uri, resp)
++}
++
++func protected(t *testing.T, localAuth bool) http.Handler {
++	t.Cleanup(func() { SetAccount("", "", false) })
++	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("stream")) })
++	return middlewareAuth("cams", "s3cret", localAuth, ok)
++}
++
++func serve(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++	return w
++}
++
++func lan(method, target string) *http.Request {
++	r := httptest.NewRequest(method, target, nil)
++	r.RemoteAddr = "192.0.2.7:40000"
++	return r
++}
++
++func nonceOf(t *testing.T, w *httptest.ResponseRecorder) string {
++	challenges := w.Result().Header.Values("WWW-Authenticate")
++	require.Len(t, challenges, 2)
++	require.True(t, strings.HasPrefix(challenges[0], `Digest realm="go2rtc", qop="auth", algorithm=MD5, nonce="`))
++	require.Equal(t, `Basic realm="go2rtc"`, challenges[1])
++	return strings.Split(challenges[0], `nonce="`)[1][:32]
++}
++
++func TestNoCredentialsIsRefused(t *testing.T) {
++	h := protected(t, false)
++	for _, path := range []string{"/api/stream.mjpeg?src=cam", "/api/stream.m3u8?src=cam", "/api/webrtc?src=cam", "/api/ws?src=cam", "/api/frame.jpeg?src=cam", "/api/health"} {
++		w := serve(h, lan("GET", path))
++		require.Equal(t, http.StatusUnauthorized, w.Code, path)
++		require.NotContains(t, w.Body.String(), "stream", path)
++		nonceOf(t, w)
++	}
++}
++
++func TestBasic(t *testing.T) {
++	h := protected(t, false)
++	r := lan("GET", "/api/stream.mjpeg?src=cam")
++	r.SetBasicAuth("cams", "s3cret")
++	require.Equal(t, http.StatusOK, serve(h, r).Code)
++	r = lan("GET", "/api/stream.mjpeg?src=cam")
++	r.SetBasicAuth("cams", "wrong")
++	require.Equal(t, http.StatusUnauthorized, serve(h, r).Code)
++	r = lan("GET", "/api/stream.mjpeg?src=cam")
++	r.SetBasicAuth("admin", "s3cret")
++	require.Equal(t, http.StatusUnauthorized, serve(h, r).Code)
++}
++
++func TestDigest(t *testing.T) {
++	h := protected(t, false)
++	uri := "/api/stream.m3u8?src=cam"
++	nonce := nonceOf(t, serve(h, lan("GET", uri)))
++
++	r := lan("GET", uri)
++	r.Header.Set("Authorization", digestHeader("cams", "s3cret", "GET", uri, nonce))
++	require.Equal(t, http.StatusOK, serve(h, r).Code)
++
++	r = lan("GET", uri)
++	r.Header.Set("Authorization", digestHeader("cams", "wrong", "GET", uri, nonce))
++	require.Equal(t, http.StatusUnauthorized, serve(h, r).Code)
++
++	// A response for one path does not open another
++	other := "/api/stream.mjpeg?src=cam"
++	r = lan("GET", other)
++	r.Header.Set("Authorization", digestHeader("cams", "s3cret", "GET", uri, nonce))
++	require.Equal(t, http.StatusUnauthorized, serve(h, r).Code)
++
++	// A nonce this server never gave
++	r = lan("GET", uri)
++	r.Header.Set("Authorization", digestHeader("cams", "s3cret", "GET", uri, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
++	require.Equal(t, http.StatusUnauthorized, serve(h, r).Code)
++}
++
++func TestDigestStaleNonce(t *testing.T) {
++	h := protected(t, false)
++	uri := "/api/frame.jpeg?src=cam"
++	nonce := nonceAt(time.Now().Add(-DigestNonceLifetime - time.Minute))
++	r := lan("GET", uri)
++	r.Header.Set("Authorization", digestHeader("cams", "s3cret", "GET", uri, nonce))
++	w := serve(h, r)
++	require.Equal(t, http.StatusUnauthorized, w.Code)
++	require.Contains(t, w.Result().Header.Values("WWW-Authenticate")[0], "stale=true")
++}
++
++func TestLoopbackIsOpenUnlessLocalAuth(t *testing.T) {
++	r := httptest.NewRequest("GET", "/api/health", nil)
++	r.RemoteAddr = "127.0.0.1:5000"
++	require.Equal(t, http.StatusOK, serve(protected(t, false), r).Code)
++	require.Equal(t, http.StatusUnauthorized, serve(protected(t, true), r).Code)
++}
++
++func TestNoAccountIsOpen(t *testing.T) {
++	SetAccount("", "", false)
++	require.False(t, AuthRequired(lan("GET", "/api/frame.jpeg")))
++	require.False(t, CheckPassword("", ""))
++}
++
++func TestOnvifPathIsLeftToTheOnvifServer(t *testing.T) {
++	http.HandleFunc(onvifPattern, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("onvif")) })
++	t.Cleanup(func() { SetAccount("", "", false) })
++	h := middlewareAuth("cams", "s3cret", false, http.DefaultServeMux)
++	w := serve(h, lan("POST", "/onvif/device_service"))
++	require.Equal(t, http.StatusOK, w.Code)
++	require.Equal(t, "onvif", w.Body.String())
++	// A path that only cleans to /onvif/ is redirected, never served unchecked elsewhere
++	w = serve(h, lan("GET", "/onvif/../api/stream.mjpeg?src=cam"))
++	require.Equal(t, http.StatusUnauthorized, w.Code)
++}
++
++func TestParseDigest(t *testing.T) {
++	p := parseDigest(`username="a\"b", realm=go2rtc, nc=00000001`)
++	require.Equal(t, `a"b`, p["username"])
++	require.Equal(t, "go2rtc", p["realm"])
++	require.Equal(t, "00000001", p["nc"])
++	require.Empty(t, parseDigest(`username="a", username="b"`))
++	require.Empty(t, parseDigest(`username="unterminated`))
++}
+diff --git a/internal/onvif/auth_test.go b/internal/onvif/auth_test.go
+new file mode 100644
+index 0000000..29baaf6
+--- /dev/null
++++ b/internal/onvif/auth_test.go
+@@ -0,0 +1,90 @@
++package onvif
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/stretchr/testify/require"
++)
++
++func soap(op, header string) string {
++	return `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header>` + header + `</s:Header><s:Body>` +
++		`<` + op + ` xmlns="http://www.onvif.org/ver10/media/wsdl"/></s:Body></s:Envelope>`
++}
++
++func call(body, remote string, prepare func(*http.Request)) *httptest.ResponseRecorder {
++	r := httptest.NewRequest("POST", "/onvif/media_service", strings.NewReader(body))
++	r.RemoteAddr = remote
++	if prepare != nil {
++		prepare(r)
++	}
++	w := httptest.NewRecorder()
++	onvifDeviceService(w, r)
++	return w
++}
++
++func withAccount(t *testing.T) {
++	api.SetAccount("cams", "s3cret", false)
++	t.Cleanup(func() { api.SetAccount("", "", false) })
++}
++
++const lanClient = "192.0.2.7:40000"
++
++func TestOnvifWithoutCredentialsIsRefused(t *testing.T) {
++	withAccount(t)
++	for _, op := range []string{"GetProfiles", "GetStreamUri", "GetSnapshotUri", "GetDeviceInformation", "GetScopes", "GetVideoSources"} {
++		w := call(soap(op, ""), lanClient, nil)
++		require.Equal(t, http.StatusUnauthorized, w.Code, op)
++		require.Contains(t, w.Body.String(), "ter:NotAuthorized", op)
++		require.NotContains(t, w.Body.String(), op+"Response", op)
++		require.True(t, strings.HasPrefix(w.Result().Header.Values("WWW-Authenticate")[0], "Digest "), op)
++	}
++}
++
++func TestOnvifPreAuthCallsStayOpen(t *testing.T) {
++	withAccount(t)
++	for _, op := range []string{"GetSystemDateAndTime", "GetCapabilities", "GetServices", "GetServiceCapabilities", "GetHostname"} {
++		w := call(soap(op, ""), lanClient, nil)
++		require.Equal(t, http.StatusOK, w.Code, op)
++	}
++}
++
++func TestOnvifWSSecurity(t *testing.T) {
++	withAccount(t)
++	good := `<Security><UsernameToken><Username>cams</Username><Password Type="#PasswordText">s3cret</Password></UsernameToken></Security>`
++	w := call(soap("GetProfiles", good), lanClient, nil)
++	require.Equal(t, http.StatusOK, w.Code)
++	require.Contains(t, w.Body.String(), "GetProfilesResponse")
++
++	bad := strings.Replace(good, "s3cret", "wrong", 1)
++	require.Equal(t, http.StatusUnauthorized, call(soap("GetProfiles", bad), lanClient, nil).Code)
++}
++
++func TestOnvifHTTPBasic(t *testing.T) {
++	withAccount(t)
++	w := call(soap("GetProfiles", ""), lanClient, func(r *http.Request) { r.SetBasicAuth("cams", "s3cret") })
++	require.Equal(t, http.StatusOK, w.Code)
++	w = call(soap("GetProfiles", ""), lanClient, func(r *http.Request) { r.SetBasicAuth("cams", "nope") })
++	require.Equal(t, http.StatusUnauthorized, w.Code)
++}
++
++func TestOnvifOpenWithoutAccountOrOnLoopback(t *testing.T) {
++	require.Equal(t, http.StatusOK, call(soap("GetProfiles", ""), lanClient, nil).Code)
++	withAccount(t)
++	require.Equal(t, http.StatusOK, call(soap("GetProfiles", ""), "127.0.0.1:5000", nil).Code)
++}
++
++// A Digest client (curl --digest among them) sends its first POST with an empty body and
++// waits for the challenge: it must get the 401, not a 400 for the missing body.
++func TestOnvifEmptyBodyIsChallenged(t *testing.T) {
++	withAccount(t)
++	w := call("", lanClient, nil)
++	require.Equal(t, http.StatusUnauthorized, w.Code)
++	require.True(t, strings.HasPrefix(w.Result().Header.Values("WWW-Authenticate")[0], "Digest "))
++	// With the account, an empty body is still malformed
++	w = call("", lanClient, func(r *http.Request) { r.SetBasicAuth("cams", "s3cret") })
++	require.Equal(t, http.StatusBadRequest, w.Code)
++}
+diff --git a/internal/onvif/onvif.go b/internal/onvif/onvif.go
+index 05656bf..c9edb1a 100644
+--- a/internal/onvif/onvif.go
++++ b/internal/onvif/onvif.go
+@@ -91,6 +91,18 @@ func onvifDeviceService(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	operation := onvif.GetRequestAction(b)
++	if ok, stale := authorized(r, b, operation); !ok {
++		// The challenge serves clients that authenticate over HTTP; WS-Security clients
++		// read the fault.
++		api.Challenge(w, stale)
++		w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
++		w.WriteHeader(http.StatusUnauthorized)
++		if _, err = w.Write(onvif.NotAuthorizedResponse()); err != nil {
++			log.Error().Err(err).Caller().Send()
++		}
++		return
++	}
++
+ 	if operation == "" {
+ 		http.Error(w, "malformed request body", http.StatusBadRequest)
+ 		return
+@@ -264,3 +276,22 @@ func apiOnvif(w http.ResponseWriter, r *http.Request) {
+ 
+ 	api.ResponseSources(w, items)
+ }
++
++// authorized: the api account is off, the client is on loopback, the operation is open to
++// anyone by the ONVIF spec (PRE_AUTH), or the request carries the account as a WS-Security
++// UsernameToken (digest or text) or as HTTP Digest or Basic. A request with more than one
++// Security header or UsernameToken is refused. stale: a right Digest on an expired nonce.
++func authorized(r *http.Request, body []byte, operation string) (ok, stale bool) {
++	if !api.AuthRequired(r) || onvif.PreAuthOperations[operation] {
++		return true, false
++	}
++	token, found, readable := onvif.FindUsernameToken(body)
++	if !readable {
++		return false, false
++	}
++	user, pass := api.Account()
++	if found && token.Check(user, pass) {
++		return true, false
++	}
++	return api.Authorized(r)
++}
+diff --git a/pkg/onvif/wsse.go b/pkg/onvif/wsse.go
+new file mode 100644
+index 0000000..ab3b3b0
+--- /dev/null
++++ b/pkg/onvif/wsse.go
+@@ -0,0 +1,134 @@
++package onvif
++
++import (
++	"bytes"
++	"crypto/sha1"
++	"crypto/subtle"
++	"encoding/base64"
++	"encoding/xml"
++	"io"
++	"strings"
++)
++
++// UsernameToken is the WS-Security UsernameToken of a request's SOAP Header.
++type UsernameToken struct {
++	Username string
++	Password string
++	Digest   bool // PasswordDigest, base64(SHA1(nonce + created + password)); else PasswordText
++	Nonce    []byte
++	Created  string
++}
++
++const passwordDigestType = "#PasswordDigest"
++
++// PreAuthOperations may be called without credentials: the PRE_AUTH access class of the
++// ONVIF Core Specification. A client asks GetSystemDateAndTime first, to compute the clock
++// offset its WS-Security digest needs, and the others to find the services.
++var PreAuthOperations = map[string]bool{
++	"GetSystemDateAndTime":   true,
++	"GetWsdlUrl":             true,
++	"GetServices":            true,
++	"GetServiceCapabilities": true,
++	"GetCapabilities":        true,
++	"GetHostname":            true,
++	"GetEndpointReference":   true,
++}
++
++// FindUsernameToken returns the UsernameToken of Envelope/Header/Security, found by local
++// names. found is false when there is none; ok is false when the request cannot be read, or
++// holds more than one Security or UsernameToken (ambiguous: refused).
++func FindUsernameToken(b []byte) (token UsernameToken, found, ok bool) {
++	dec := xml.NewDecoder(bytes.NewReader(b))
++	dec.Strict = true
++	var path []string
++	var field string
++	var text strings.Builder
++	securities, tokens := 0, 0
++	for {
++		t, err := dec.Token()
++		if err == io.EOF {
++			return token, tokens == 1, tokens <= 1 && securities <= 1
++		}
++		if err != nil {
++			return UsernameToken{}, false, false
++		}
++		switch el := t.(type) {
++		case xml.StartElement:
++			path = append(path, el.Name.Local)
++			switch {
++			case match(path, "Envelope", "Header", "Security"):
++				securities++
++			case match(path, "Envelope", "Header", "Security", "UsernameToken"):
++				tokens++
++			case match(path, "Envelope", "Header", "Security", "UsernameToken", "*"):
++				field = el.Name.Local
++				text.Reset()
++				if field == "Password" {
++					for _, a := range el.Attr {
++						if a.Name.Local == "Type" && strings.HasSuffix(a.Value, passwordDigestType) {
++							token.Digest = true
++						}
++					}
++				}
++			}
++		case xml.CharData:
++			if field != "" {
++				text.Write(el)
++			}
++		case xml.EndElement:
++			if field != "" && len(path) == 5 {
++				value := strings.TrimSpace(text.String())
++				switch field {
++				case "Username":
++					token.Username = value
++				case "Password":
++					token.Password = value
++				case "Nonce":
++					if token.Nonce, err = base64.StdEncoding.DecodeString(value); err != nil {
++						return UsernameToken{}, false, false
++					}
++				case "Created":
++					token.Created = value
++				}
++				field = ""
++			}
++			path = path[:len(path)-1]
++		}
++	}
++}
++
++func match(path []string, want ...string) bool {
++	if len(path) != len(want) {
++		return false
++	}
++	for i := range want {
++		if want[i] != "*" && path[i] != want[i] {
++			return false
++		}
++	}
++	return true
++}
++
++// Check compares the token with an account, in constant time. Freshness (Created) is not
++// checked: clients' clocks drift, and over plain HTTP a token is no more secret than the
++// answer it protects.
++func (t UsernameToken) Check(user, pass string) bool {
++	if user == "" || subtle.ConstantTimeCompare([]byte(t.Username), []byte(user)) != 1 {
++		return false
++	}
++	want := pass
++	if t.Digest {
++		sum := sha1.Sum(append(append(append([]byte{}, t.Nonce...), t.Created...), pass...))
++		want = base64.StdEncoding.EncodeToString(sum[:])
++	}
++	return subtle.ConstantTimeCompare([]byte(t.Password), []byte(want)) == 1
++}
++
++// NotAuthorizedResponse is the SOAP fault of a call without valid credentials
++// (ter:NotAuthorized, as the ONVIF Core Specification names it).
++func NotAuthorizedResponse() []byte {
++	return []byte(`<?xml version="1.0" encoding="UTF-8"?>` +
++		`<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:ter="http://www.onvif.org/ver10/error">` +
++		`<s:Body><s:Fault><s:Code><s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:NotAuthorized</s:Value></s:Subcode></s:Code>` +
++		`<s:Reason><s:Text xml:lang="en">Sender not authorized</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>`)
++}
+diff --git a/pkg/onvif/wsse_test.go b/pkg/onvif/wsse_test.go
+new file mode 100644
+index 0000000..77011a4
+--- /dev/null
++++ b/pkg/onvif/wsse_test.go
+@@ -0,0 +1,72 @@
++package onvif
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// The header as python-onvif-zeep (Home Assistant) and ONVIF Device Manager send it. The
++// digest was computed outside Go: base64(SHA1(nonce + created + "s3cret")).
++const wsseRequest = `<?xml version="1.0" encoding="utf-8"?>
++<soap-env:Envelope xmlns:soap-env="http://www.w3.org/2003/05/soap-envelope">
++<soap-env:Header><wsse:Security xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" soap-env:mustUnderstand="1">
++<wsse:UsernameToken><wsse:Username>cams</wsse:Username>
++<wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">pXuKJ1nupCYfOFg28zMkfr30O5o=</wsse:Password>
++<wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">LKqI6G/AikKCQrN0zqZFlg==</wsse:Nonce>
++<wsu:Created xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">2026-12-11T10:00:00.000Z</wsu:Created>
++</wsse:UsernameToken></wsse:Security></soap-env:Header>
++<soap-env:Body><ns0:GetProfiles xmlns:ns0="http://www.onvif.org/ver10/media/wsdl"/></soap-env:Body></soap-env:Envelope>`
++
++func TestUsernameTokenDigest(t *testing.T) {
++	token, found, ok := FindUsernameToken([]byte(wsseRequest))
++	require.True(t, ok)
++	require.True(t, found)
++	require.True(t, token.Digest)
++	require.True(t, token.Check("cams", "s3cret"))
++	require.False(t, token.Check("cams", "wrong"))
++	require.False(t, token.Check("other", "s3cret"))
++	require.False(t, token.Check("", ""))
++}
++
++func TestUsernameTokenText(t *testing.T) {
++	body := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header><Security><UsernameToken>` +
++		`<Username>cams</Username><Password Type="...#PasswordText">s3cret</Password></UsernameToken></Security></s:Header>` +
++		`<s:Body><GetProfiles/></s:Body></s:Envelope>`
++	token, found, ok := FindUsernameToken([]byte(body))
++	require.True(t, ok && found)
++	require.False(t, token.Digest)
++	require.True(t, token.Check("cams", "s3cret"))
++	// A plain password that happens to equal the digest is not a digest
++	require.False(t, token.Check("cams", "other"))
++}
++
++func TestUsernameTokenOnlyInHeader(t *testing.T) {
++	// A token in the Body is not WS-Security
++	body := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><Security><UsernameToken>` +
++		`<Username>cams</Username><Password>s3cret</Password></UsernameToken></Security></s:Body></s:Envelope>`
++	_, found, ok := FindUsernameToken([]byte(body))
++	require.True(t, ok)
++	require.False(t, found)
++}
++
++func TestUsernameTokenAmbiguousOrBroken(t *testing.T) {
++	two := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header><Security>` +
++		`<UsernameToken><Username>a</Username></UsernameToken><UsernameToken><Username>b</Username></UsernameToken>` +
++		`</Security></s:Header><s:Body><GetProfiles/></s:Body></s:Envelope>`
++	_, _, ok := FindUsernameToken([]byte(two))
++	require.False(t, ok)
++	_, _, ok = FindUsernameToken([]byte(`<s:Envelope><s:Header>`))
++	require.False(t, ok)
++	badNonce := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header><Security><UsernameToken>` +
++		`<Username>cams</Username><Nonce>***</Nonce></UsernameToken></Security></s:Header><s:Body/></s:Envelope>`
++	_, _, ok = FindUsernameToken([]byte(badNonce))
++	require.False(t, ok)
++}
++
++func TestPreAuthOperations(t *testing.T) {
++	require.True(t, PreAuthOperations["GetSystemDateAndTime"])
++	for _, op := range []string{"GetProfiles", "GetStreamUri", "GetSnapshotUri", "GetDeviceInformation", "SystemReboot"} {
++		require.False(t, PreAuthOperations[op], op)
++	}
++}

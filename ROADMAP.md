@@ -16,11 +16,6 @@ What is deferred, and why. Each item says what it is and the reason it waits, wa
 - **go2rtc's default WebRTC STUN servers are public** (Google, Cloudflare): pin or empty them if the `webrtc` output is
   used.
 
-## Ideas
-
-- **Require the camera account on go2rtc's own ONVIF in default mode.** Today only RTSP checks it; ONVIF only
-  describes the stream and can no longer change anything, so this is optional.
-
 ## Dropped
 
 - **A low-quality sub stream for MJPEG cameras**: out of scope, no client needs it.

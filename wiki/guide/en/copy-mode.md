@@ -21,7 +21,8 @@ cameras:
 ```
 
 Every RTSP client reads `rtsp://cams:PASSWORD@198.51.100.23:554/workshop` (one RTSP output, any number of
-clients), and a browser reads `http://198.51.100.23/api/stream.mjpeg?src=workshop_mjpeg`.
+clients), and a browser reads `http://198.51.100.23/api/stream.mjpeg?src=workshop_mjpeg` with the same account,
+which it asks for.
 
 ## What each output gets {#what-each-output-gets}
 

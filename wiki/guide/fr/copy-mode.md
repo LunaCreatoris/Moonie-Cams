@@ -21,7 +21,8 @@ cameras:
 ```
 
 Tous les clients RTSP lisent `rtsp://cams:MOT_DE_PASSE@198.51.100.23:554/atelier` (une seule sortie RTSP, autant de
-clients que voulu), et un navigateur lit `http://198.51.100.23/api/stream.mjpeg?src=atelier_mjpeg`.
+clients que voulu), et un navigateur lit `http://198.51.100.23/api/stream.mjpeg?src=atelier_mjpeg` avec le même
+compte, qu'il demande.
 
 ## Ce que chaque sortie a {#what-each-output-gets}
 

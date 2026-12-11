@@ -32,10 +32,21 @@ restarts after a crash, it gets a new namespace and this process is left alone i
 (loopback only). watch_go2rtc notices that go2rtc is no longer on localhost and exits non-zero,
 so that the restart policy starts this container again, into go2rtc's current namespace.
 
+Every call but the ONVIF Core Specification's PRE_AUTH ones (GetSystemDateAndTime, GetCapabilities,
+GetServices...) must carry the camera account (ONVIF_USER and its password), checked here before
+anything is relayed (see authenticate): a WS-Security UsernameToken in the SOAP Header, or HTTP
+Digest or Basic. A lenient camera never answers a client that has no account. A call without
+credentials gets a 401 NotAuthorized fault, with the camera's own HTTP challenge when it has one,
+fetched with a fixed GetDeviceInformation (CHALLENGE_PROBE). OUTPUT_AUTH=off turns the check off.
+
 Configured from the environment (see config_from_env); app.py writes it in compose.yml.
 """
 
+import base64
+import binascii
 import datetime
+import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -46,19 +57,44 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 from flask import Flask, Response, request
 from lxml import etree
 from werkzeug.exceptions import RequestEntityTooLarge
-from werkzeug.http import parse_options_header
+from werkzeug.http import parse_dict_header, parse_options_header
 
 SOAP_NS = "http://www.w3.org/2003/05/soap-envelope"
 SOAP11_NS = "http://schemas.xmlsoap.org/soap/envelope/"
 PTZ_NS = "http://www.onvif.org/ver20/ptz/wsdl"
 EVENTS_NS = "http://www.onvif.org/ver10/events/wsdl"
 SOAP_XML = "application/soap+xml; charset=utf-8"
+ONVIF_ERROR_NS = "http://www.onvif.org/ver10/error"
+
+# Calls anyone may make, with no account: the PRE_AUTH access class of the ONVIF Core
+# Specification. A client asks GetSystemDateAndTime first, for the clock offset its WS-Security
+# digest needs, and the others to find the services.
+PRE_AUTH = frozenset(
+    {
+        "GetSystemDateAndTime",
+        "GetWsdlUrl",
+        "GetServices",
+        "GetServiceCapabilities",
+        "GetCapabilities",
+        "GetHostname",
+        "GetEndpointReference",
+    }
+)
+PASSWORD_DIGEST = "#PasswordDigest"
+# Sent to the camera, never the client's own call, to fetch its HTTP challenge for a client
+# that sent no credentials: a read that every camera requires an account for.
+CHALLENGE_PROBE = (
+    b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>'
+    b'<tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>'
+)
+# Digest algorithms (RFC 7616) and their hash
+DIGEST_HASHES = {"MD5": hashlib.md5, "SHA-256": hashlib.sha256}
 
 
 def ns_key(namespace: str | None) -> str:
@@ -259,15 +295,24 @@ def camera_address(url: str) -> tuple[str, int]:
     )
 
 
-def fault(code: str, reason: str) -> Response:
-    """A SOAP 1.2 fault; HTTP 500 as the SOAP 1.2 HTTP binding asks for."""
-    envelope = etree.Element(f"{{{SOAP_NS}}}Envelope", nsmap={"env": SOAP_NS})
+def fault(code: str, reason: str, subcode: str | None = None, status: int = 500) -> Response:
+    """A SOAP 1.2 fault; HTTP 500 as the SOAP 1.2 HTTP binding asks for, unless `status` says."""
+    envelope = etree.Element(f"{{{SOAP_NS}}}Envelope", nsmap={"env": SOAP_NS, "ter": ONVIF_ERROR_NS})
     fault_el = etree.SubElement(etree.SubElement(envelope, f"{{{SOAP_NS}}}Body"), f"{{{SOAP_NS}}}Fault")
-    etree.SubElement(etree.SubElement(fault_el, f"{{{SOAP_NS}}}Code"), f"{{{SOAP_NS}}}Value").text = f"env:{code}"
+    code_el = etree.SubElement(fault_el, f"{{{SOAP_NS}}}Code")
+    etree.SubElement(code_el, f"{{{SOAP_NS}}}Value").text = f"env:{code}"
+    if subcode:
+        sub = etree.SubElement(code_el, f"{{{SOAP_NS}}}Subcode")
+        etree.SubElement(sub, f"{{{SOAP_NS}}}Value").text = subcode
     text = etree.SubElement(etree.SubElement(fault_el, f"{{{SOAP_NS}}}Reason"), f"{{{SOAP_NS}}}Text")
     text.set("{http://www.w3.org/XML/1998/namespace}lang", "en")
     text.text = reason
-    return Response(etree.tostring(envelope, xml_declaration=True, encoding="UTF-8"), 500, content_type=SOAP_XML)
+    return Response(etree.tostring(envelope, xml_declaration=True, encoding="UTF-8"), status, content_type=SOAP_XML)
+
+
+def not_authorized() -> Response:
+    """The answer to a call without valid credentials: 401 and a ter:NotAuthorized fault."""
+    return fault("Sender", "Sender not authorized", "ter:NotAuthorized", 401)
 
 
 def parse(body: bytes, parser=PARSER):
@@ -550,6 +595,124 @@ def is_success(answer) -> bool:
         return False
     root = parse(answer.content)
     return root is not None and not has_dtd(root) and answer_operation(root) not in ("", "Fault")
+
+
+def safe_equal(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def username_tokens(root) -> list | None:
+    """The UsernameTokens of Envelope/Header/Security, by local names; None when there is more than
+    one Security header or token (ambiguous: the camera may read another one than the proxy)."""
+    header = next((el for el in root if isinstance(el.tag, str) and localname(el) == "Header"), None)
+    if header is None:
+        return []
+    securities = [el for el in header if isinstance(el.tag, str) and localname(el) == "Security"]
+    tokens = [t for sec in securities for t in sec if isinstance(t.tag, str) and localname(t) == "UsernameToken"]
+    if len(securities) > 1 or len(tokens) > 1:
+        return None
+    return tokens
+
+
+def token_field(token, name: str):
+    found = [el for el in token if isinstance(el.tag, str) and localname(el) == name]
+    return found[0] if len(found) == 1 else None
+
+
+def check_token(token, account: tuple[str, str]) -> bool:
+    """A WS-Security UsernameToken against the account: PasswordDigest, Base64(SHA-1(nonce + created
+    + password)), or PasswordText. Created is not checked for freshness: clients' clocks drift, and
+    over plain HTTP a token is no more secret than the answer it guards."""
+    user, password = account
+    username, given = token_field(token, "Username"), token_field(token, "Password")
+    if username is None or given is None or not safe_equal((username.text or "").strip(), user):
+        return False
+    value = (given.text or "").strip()
+    if not given.get("Type", "").endswith(PASSWORD_DIGEST):
+        return safe_equal(value, password)
+    nonce_el, created_el = token_field(token, "Nonce"), token_field(token, "Created")
+    if nonce_el is None or created_el is None:
+        return False
+    try:
+        nonce = base64.b64decode((nonce_el.text or "").strip(), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    created = (created_el.text or "").strip()
+    digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + password.encode()).digest()).decode()
+    return safe_equal(value, digest)
+
+
+def check_http(header: str, method: str, path: str, query: str, account: tuple[str, str]) -> bool:
+    """An Authorization header (Basic, or Digest computed on the camera's own challenge) against the
+    account. The camera checks a Digest nonce's freshness; the proxy checks the response, and that
+    its uri is the one requested, so a response seen for one call cannot open another path."""
+    user, password = account
+    scheme, _, rest = header.partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            given_user, _, given = base64.b64decode(rest.strip(), validate=True).decode("utf-8").partition(":")
+        except (binascii.Error, ValueError):
+            return False
+        return safe_equal(given_user, user) and safe_equal(given, password)
+    if scheme.lower() != "digest":
+        return False
+    p = parse_dict_header(rest)
+    algorithm = (p.get("algorithm") or "MD5").upper()
+    hash_ = DIGEST_HASHES.get(algorithm.removesuffix("-SESS"))
+    needed = ("username", "realm", "nonce", "uri", "response")
+    if hash_ is None or any(not p.get(k) for k in needed) or not safe_equal(p["username"], user):
+        return False
+    uri = urlsplit(p["uri"])
+    if unquote(uri.path) != path or uri.query != query:
+        return False
+
+    def h(text: str) -> str:
+        return hash_(text.encode("utf-8")).hexdigest()
+
+    ha1 = h(f"{user}:{p['realm']}:{password}")
+    qop = p.get("qop")
+    if algorithm.endswith("-SESS"):
+        if not p.get("cnonce"):
+            return False
+        ha1 = h(f"{ha1}:{p['nonce']}:{p['cnonce']}")
+    ha2 = h(f"{method}:{p['uri']}")
+    if qop == "auth":
+        if not p.get("nc") or not p.get("cnonce"):
+            return False
+        want = h(f"{ha1}:{p['nonce']}:{p['nc']}:{p['cnonce']}:auth:{ha2}")
+    elif qop is None:
+        want = h(f"{ha1}:{p['nonce']}:{ha2}")
+    else:
+        return False
+    return safe_equal(p["response"].lower(), want)
+
+
+def authenticate(call: "Call", actions: list[str], account: tuple[str, str] | None) -> str:
+    """ "ok" when the call may be relayed, "no-auth" when it carries no credentials, "auth" when they
+    are wrong or ambiguous.
+
+    A PRE_AUTH call is open when it is the Body's one operation and every action header and
+    WS-Addressing Action names a PRE_AUTH call too: a camera may dispatch on either. A
+    UsernameToken, when there is one, decides; otherwise the Authorization header does.
+    """
+    if account is None:
+        return "ok"
+    root = parse(call.body, REQUEST_PARSER) if call.body else None
+    names = [split_action(a)[1] for a in actions]
+    if root is not None:
+        names += [split_action(wsa_action(el))[1] for el in root.iter("{*}Action")]
+    if len(call.ops) == 1 and not call.ptz and all(n in PRE_AUTH for n in [*call.ops, *names]):
+        return "ok"
+    tokens = username_tokens(root) if root is not None else []
+    if tokens is None:
+        return "auth"
+    if tokens:
+        return "ok" if check_token(tokens[0], account) else "auth"
+    header = request.headers.get("Authorization")
+    if header is None:
+        return "no-auth"
+    query = request.query_string.decode("latin-1")
+    return "ok" if check_http(header, request.method, request.path, query, account) else "auth"
 
 
 class PtzHold:
@@ -850,8 +1013,10 @@ def create_app(
     clock=time.monotonic,
     log_level: str = "writes",
     wall=lambda: datetime.datetime.now(datetime.UTC),
+    account: tuple[str, str] | None = None,
 ) -> Flask:
-    """The proxy app. `clock` times PTZ holds and requests; `wall` gives each log line its UTC time."""
+    """The proxy app. `clock` times PTZ holds and requests; `wall` gives each log line its UTC time.
+    `account` is the camera account every call but the PRE_AUTH ones must carry (None: no check)."""
     if log_level not in LOG_LEVELS:
         raise ValueError(f"PROXY_LOG must be one of {', '.join(LOG_LEVELS)}")
     app = Flask("onvif_proxy")
@@ -876,6 +1041,22 @@ def create_app(
             return session.request(
                 request.method, url, data=body, headers=headers, timeout=TIMEOUT, allow_redirects=False
             )
+
+    def challenge() -> str | None:
+        """The camera's own HTTP challenge, fetched with CHALLENGE_PROBE, or None."""
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                answer = session.post(
+                    camera + request.path,
+                    data=CHALLENGE_PROBE,
+                    headers={"Content-Type": "application/soap+xml; charset=utf-8"},
+                    timeout=TIMEOUT,
+                    allow_redirects=False,
+                )
+        except requests.RequestException:
+            return None
+        return answer.headers.get("WWW-Authenticate") if answer.status_code == 401 else None
 
     def busy(client: str) -> str:
         """The ptz-busy decision: who holds PTZ and for how many seconds more ("-" when unknown)."""
@@ -919,11 +1100,22 @@ def create_app(
             done(None, "refused:too-large")
             raise
         try:
-            call = inspect(data, request_actions())
+            actions = request_actions()
+            call = inspect(data, actions)
         except Refused as refused:
             return done(fault("Sender", str(refused)), f"refused:{refused.code}", refused.ops, summary=refused.summary)
         body = call.body
         seen = {"ops": call.ops, "on_ptz": call.on_ptz or call.ptz, "summary": call.summary}
+        try:
+            verdict = authenticate(call, actions, account)
+        except Refused as refused:
+            return done(fault("Sender", str(refused)), f"refused:{refused.code}", **seen)
+        if verdict != "ok":
+            # Checked before the PTZ arbitration: a call without the account never takes the hold.
+            reply = not_authorized()
+            if verdict == "no-auth" and (header := challenge()):
+                reply.headers["WWW-Authenticate"] = header
+            return done(reply, f"refused:{verdict}", **seen)
         decision = "relayed"
 
         try:
@@ -1004,6 +1196,7 @@ def config_from_env() -> dict:
     if log_level not in LOG_LEVELS:
         raise ValueError(f"PROXY_LOG must be one of {', '.join(LOG_LEVELS)}")
     return {
+        "account": account_from_env(),
         "camera": camera,
         "camera_host": camera_host,
         "camera_port": camera_port,
@@ -1017,6 +1210,33 @@ def config_from_env() -> dict:
         "http_ports": tuple(int(p) for p in os.environ.get("HTTP_PORTS", "80 2020").split()),
         "log_level": log_level,
     }
+
+
+def account_from_env() -> tuple[str, str] | None:
+    """The camera account every call must carry: ONVIF_USER, with ONVIF_PASSWORD_FILE (a secret
+    file, trimmed as go2rtc trims it) or ONVIF_PASSWORD. None only with OUTPUT_AUTH=off: a proxy
+    with no account and no explicit opt-out refuses to start (fail closed)."""
+    output_auth = os.environ.get("OUTPUT_AUTH", "on")
+    if output_auth not in ("on", "off"):
+        raise ValueError("OUTPUT_AUTH must be on or off")
+    if output_auth == "off":
+        return None
+    user = os.environ.get("ONVIF_USER", "")
+    if not user:
+        raise ValueError("ONVIF_USER is required (or OUTPUT_AUTH=off)")
+    if "ONVIF_PASSWORD_FILE" in os.environ:
+        try:
+            with open(os.environ["ONVIF_PASSWORD_FILE"], encoding="utf-8") as file:
+                password = file.read().strip()
+        except OSError:
+            raise ValueError("ONVIF_PASSWORD_FILE cannot be read") from None
+        if not password:
+            raise ValueError("ONVIF_PASSWORD_FILE is empty")
+    else:
+        password = os.environ.get("ONVIF_PASSWORD", "")
+        if not password:
+            raise ValueError("ONVIF_PASSWORD_FILE or ONVIF_PASSWORD is required with ONVIF_USER")
+    return user, password
 
 
 def serve_options(config: dict) -> dict:

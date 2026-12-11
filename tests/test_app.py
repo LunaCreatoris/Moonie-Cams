@@ -438,7 +438,13 @@ PROXY_CAM = {
 def test_proxy_mode_hands_onvif_to_the_proxy(tmp_path):
     config, _ = render_one(tmp_path, **PROXY_CAM)
     # go2rtc's own ONVIF server is off; its API moves off port 80, which the proxy takes.
-    assert config["api"] == {"listen": ":1984", "allow_paths": ["/api/frame.jpeg"]}
+    # The snapshot asks for the camera account, like ONVIF and RTSP.
+    assert config["api"] == {
+        "listen": ":1984",
+        "allow_paths": ["/api/frame.jpeg"],
+        "username": "cams",
+        "password": "${CAM_SOURCE_PASSWORD}",
+    }
     # One RTSP session per Tapo stream, passed through, without the camera's speaker.
     assert config["streams"] == {
         "cam": ["rtsp://cams:${CAM_SOURCE_PASSWORD_URL}@192.0.2.10:554/stream1#backchannel=0"],
@@ -473,6 +479,8 @@ def test_proxy_service_shares_the_copy_network(tmp_path):
         "RTSP_PORT": "554",
         "SNAPSHOT_PORT": "1984",
         "HTTP_PORTS": "80 2020",
+        "ONVIF_USER": "cams",
+        "ONVIF_PASSWORD_FILE": "/run/secrets/CAM_SOURCE_PASSWORD",
     }
 
 
@@ -1362,3 +1370,102 @@ def test_webeditor_check_renders_one_copy_with_its_secret_on_the_host(tmp_path):
     script = (ROOT / "tests" / "webeditor_check" / "check.sh").read_text(encoding="utf-8")
     assert "--host-dir=$dir/generated" in script
     assert "$dir/secrets/WEBCHECK_OUTPUT_PASSWORD" in script
+
+
+# Output authentication: every output of a copy asks for its account, ONVIF and the HTTP ones
+# (MJPEG, HLS, WebRTC signalling, the snapshot) as well as RTSP.
+OUTPUT_ACCOUNT = {"username": "cams", "password": "${CAM_OUTPUT_PASSWORD}"}
+
+
+@pytest.mark.parametrize("outputs", [["onvif"], ["mjpeg"], ["hls"], ["webrtc"], ["onvif", "mjpeg", "hls", "webrtc"]])
+def test_every_http_output_asks_for_the_copy_account(tmp_path, outputs):
+    config, compose = render_one(tmp_path, outputs=outputs)
+    assert {k: config["api"][k] for k in ("username", "password")} == OUTPUT_ACCOUNT
+    # The password is read from its secret file, never written in the config
+    assert {"source": "cam_output_password", "target": "CAM_OUTPUT_PASSWORD"} in compose["services"]["cam-cam"][
+        "secrets"
+    ]
+    assert compose["secrets"]["cam_output_password"] == {"file": "../secrets/CAM_OUTPUT_PASSWORD"}
+
+
+def test_the_http_outputs_and_rtsp_share_one_account(tmp_path):
+    config, _ = render_one(tmp_path, outputs=["onvif", "mjpeg"], output_user="viewer")
+    assert config["api"]["username"] == config["rtsp"]["username"] == "viewer"
+    assert config["api"]["password"] == config["rtsp"]["password"] == "${CAM_OUTPUT_PASSWORD}"
+
+
+def test_auth_also_covers_loopback_never(tmp_path):
+    # The container's own healthcheck and ffmpeg read go2rtc on loopback, with no account
+    config, _ = render_one(tmp_path, outputs=["mjpeg"])
+    assert "local_auth" not in config["api"]
+
+
+def test_copy_mode_health_on_loopback_only_needs_no_account(tmp_path):
+    config, _ = render_one(tmp_path, mode="copy", outputs=["rtsp"], ip=None, ports={"rtsp": 8554})
+    assert "username" not in config["api"]
+
+
+def test_copy_mode_public_health_asks_for_the_account(tmp_path):
+    config, _ = render_one(tmp_path, mode="copy", outputs=["mjpeg"])
+    assert "/api/health" in config["api"]["allow_paths"]
+    assert config["api"]["username"] == "cams"
+
+
+def test_proxy_mode_outputs_ask_for_the_camera_account(tmp_path):
+    config, compose = render_one(tmp_path, outputs=["onvif", "mjpeg"], **PROXY_CAM)
+    assert config["api"]["username"] == "cams"
+    assert config["api"]["password"] == "${CAM_SOURCE_PASSWORD}"
+    proxy = compose["services"]["cam-cam-onvif"]
+    assert proxy["environment"]["ONVIF_USER"] == "cams"
+    assert proxy["environment"]["ONVIF_PASSWORD_FILE"] == "/run/secrets/CAM_SOURCE_PASSWORD"
+    assert "OUTPUT_AUTH" not in proxy["environment"]
+    assert proxy["secrets"] == [{"source": "cam_source_password", "target": "CAM_SOURCE_PASSWORD"}]
+
+
+def test_proxy_mode_with_a_literal_password_hands_it_to_the_proxy(tmp_path):
+    cam = {**PROXY_CAM, "source": "rtsp://cams:pa$$w0rd@192.0.2.10:554/stream1", "source_sub": None}
+    _, compose = render_one(tmp_path, **cam)
+    proxy = compose["services"]["cam-cam-onvif"]
+    # docker compose reads $$ as one $
+    assert proxy["environment"]["ONVIF_PASSWORD"] == "pa$$$$w0rd"
+    assert "secrets" not in proxy
+
+
+def test_output_auth_false_opens_the_http_outputs_and_onvif_with_a_warning(tmp_path, capsys):
+    config, _ = render_one(tmp_path, outputs=["onvif", "mjpeg"], output_auth=False)
+    assert "username" not in config["api"] and "password" not in config["api"]
+    # RTSP keeps its account: the opt-out is for clients that cannot authenticate over HTTP
+    assert config["rtsp"]["username"] == "cams"
+    err = capsys.readouterr().err
+    assert "warning: camera cam: output_auth is false" in err
+    assert "anyone on the LAN" in err
+
+
+def test_output_auth_false_in_proxy_mode_turns_the_proxy_check_off(tmp_path, capsys):
+    config, compose = render_one(tmp_path, output_auth=False, **PROXY_CAM)
+    assert "username" not in config["api"]
+    env = compose["services"]["cam-cam-onvif"]["environment"]
+    assert env["OUTPUT_AUTH"] == "off"
+    assert "ONVIF_USER" not in env
+    assert "warning: camera cam" in capsys.readouterr().err
+
+
+def test_output_auth_is_on_by_default_and_silent(tmp_path, capsys):
+    render_one(tmp_path, outputs=["mjpeg"])
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("value", ["false", "no", 0, 1, "on"])
+def test_bad_output_auth_is_refused(tmp_path, value):
+    with pytest.raises(app.ConfigError, match="camera cam: output_auth must be true or false"):
+        render_one(tmp_path, output_auth=value)
+
+
+def test_every_example_camera_authenticates_its_outputs(tmp_path):
+    app.render(ROOT / "cameras.example.yaml", tmp_path, allow_placeholders=True)
+    for config_file in tmp_path.glob("*.yaml"):
+        if config_file.name == "compose.yml":
+            continue
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+        if config["api"]["listen"] and not config["api"]["listen"].startswith("127."):
+            assert config["api"].get("username"), config_file.name

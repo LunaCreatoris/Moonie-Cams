@@ -86,8 +86,9 @@ A password is never written in `cameras.yaml`: write `${KEY}` there, and put the
 `secrets/KEY`, alone, without quotes.
 
 - `secrets/ENTRANCE_SOURCE_PASSWORD`: the password the copy gives the real camera, that of its account.
-- `secrets/ENTRANCE_OUTPUT_PASSWORD`: the password of the copy's RTSP account (user `cams`), which the clients give the
-  copy.
+- `secrets/ENTRANCE_OUTPUT_PASSWORD`: the password of the copy's account (user `cams`), which the clients give the
+  copy for every output: RTSP, ONVIF, MJPEG, HLS, WebRTC and the snapshot. Every camera with an output needs it,
+  except in proxy mode, where clients give the real camera's account.
 
 The characters `@`, `^`, `:` and `/` are accepted. Only `"`, `\`, control characters and Unicode spaces (such as a
 no-break space) are refused: the copy then stops with one line naming the file, never its value.

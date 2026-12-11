@@ -25,7 +25,7 @@ def test_go2rtc_tag_is_checked_against_the_full_commit():
 def test_patched_packages_are_tested_in_the_build():
     text = dockerfile()
     test_line = next(line for line in text.splitlines() if "go test" in line)
-    packages = ("streams", "mjpeg", "webrtc", "onvif")
+    packages = ("streams", "mjpeg", "webrtc", "onvif", "api")
     for package in [f"./internal/{p}/" for p in packages] + ["./pkg/h264/", "./pkg/onvif/"]:
         assert package in test_line
     # Only the two upstream tests that already fail on plain v1.9.15 are skipped, by exact name
@@ -51,7 +51,7 @@ def test_onvif_reboot_is_refused_in_the_patch():
 
 def test_image_tag_is_the_same_everywhere():
     tag = app.GO2RTC_IMAGE
-    assert tag == "moonie-cams-go2rtc:1.9.15-p6"
+    assert tag == "moonie-cams-go2rtc:1.9.15-p7"
     assert f'go2rtc_image := "{tag}"' in (ROOT / "justfile").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert set(re.findall(r"moonie-cams-go2rtc:[\w.-]+", readme)) == {tag}
@@ -93,3 +93,37 @@ def test_onvif_check_covers_the_identity_and_the_secret_check():
     # A camera password holding @ ^ : / and UTF-8 (Zone, Omega, U umlaut) reaches a camera through ${KEY_URL}
     assert "printf 'p@ss^wo:rd/1 %%#?[] Zone \\316\\251 \\303\\234\\n'" in check
     assert 'good: ["rtsp://check:\\${CHECK_SOURCE_PASSWORD_URL}@$ip:8556/cam"]' in check
+
+
+def test_output_auth_patch_is_built_and_tested():
+    patches = sorted(p.name for p in GO2RTC.glob("*.patch"))
+    # It changes internal/onvif/onvif.go after onvif-profile.patch did
+    assert patches.index("onvif-profile.patch") < patches.index("output-auth.patch")
+    patch = (GO2RTC / "output-auth.patch").read_text(encoding="utf-8")
+    # HTTP Basic or Digest on the API, WS-Security on ONVIF, PRE_AUTH calls open
+    for name in ("func checkDigest(", "func FindUsernameToken(", "PreAuthOperations", "NotAuthorizedResponse"):
+        assert name in patch
+    for test in (
+        "func TestNoCredentialsIsRefused(",
+        "func TestDigest(",
+        "func TestOnvifPathIsLeftToTheOnvifServer(",
+        "func TestOnvifWithoutCredentialsIsRefused(",
+        "func TestOnvifPreAuthCallsStayOpen(",
+        "func TestUsernameTokenDigest(",
+    ):
+        assert test in patch
+    notice = (GO2RTC / "NOTICE").read_text(encoding="utf-8")
+    assert "output-auth.patch modifies go2rtc" in notice
+
+
+def test_onvif_check_proves_every_output_asks_for_the_account():
+    check = (ROOT / "tests" / "onvif" / "check.sh").read_text(encoding="utf-8")
+    for line in (
+        'want "no account on $path" 401',
+        'want "wrong password (Digest)" 401 --digest',
+        "ONVIF GetProfiles without an account",
+        "ONVIF GetProfiles with a WS-Security digest",
+        "ONVIF GetStreamUri with HTTP Digest",
+        "is open (PRE_AUTH)",
+    ):
+        assert line in check
