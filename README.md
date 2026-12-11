@@ -1,5 +1,7 @@
 # Moonie-Cams
 
+[![ci](https://github.com/LunaCreatoris/Moonie-Cams/actions/workflows/ci.yml/badge.svg)](https://github.com/LunaCreatoris/Moonie-Cams/actions/workflows/ci.yml)
+
 Cams translates and copies your cameras' streams. A stream comes in in one format and goes out in
 the ones you need: ONVIF, RTSP, MJPEG, HLS, WebRTC or RTMP. A single connection to the real camera,
 shared by every client.
@@ -40,6 +42,19 @@ Upgrading an install from before output authentication: see "Upgrade: output aut
 A step-by-step guide, from the first camera to adding it to an ONVIF client, is in
 [`wiki/guide/en/index.md`](wiki/guide/en/index.md) (also [in French](wiki/guide/fr/index.md)).
 
+## Install
+
+Every image is published for linux/amd64 and linux/arm64 on GitHub's registry (`ghcr.io/lunacreatoris/moonie-cams-*`:
+go2rtc, the ONVIF proxy, the sentinel, the webhook service and the renderer), and the rendered compose file names them:
+
+```sh
+git clone https://github.com/LunaCreatoris/Moonie-Cams.git && cd Moonie-Cams
+cp .env.example .env && cp cameras.example.yaml cameras.yaml   # set the LAN, describe the cameras
+# write each password to secrets/<KEY>, as Set up says below
+docker compose -f tools/compose.yml run --rm render             # renders generated/ with the published renderer
+docker compose --env-file .env -f generated/compose.yml up -d   # pulls the published images, starts every copy
+```
+
 ## Requirements
 
 - A Linux host running Docker with Docker Compose: each copy gets its own address and MAC on the LAN
@@ -63,9 +78,9 @@ A step-by-step guide, from the first camera to adding it to an ONVIF client, is 
      HLS, WebRTC and the snapshot. Every camera with an output needs it (not a proxied one, which
      uses the camera's account).
 4. Optional: to be told when a camera goes down or comes back, see "Webhook support".
-5. Render and start, one of two ways below. No image is published on any registry: compose builds
-   every image from this repository on the Docker host, and the first build of the patched go2rtc
-   takes a few minutes (see "How it is built").
+5. Render and start, one of two ways below. Compose pulls the published images (see Install); built
+   from this repository on the Docker host instead, the first build of the patched go2rtc takes a
+   few minutes (see "How it is built").
 
 Steps 1 to 3 without just, from the repository root (a trailing newline in a secret file is fine; a
 password typed on a command line stays in the shell's history):
@@ -82,13 +97,14 @@ On Windows, in PowerShell: `Copy-Item`, and `Set-Content -NoNewline -Path secret
 
 ```sh
 docker compose -f tools/compose.yml run --rm render
-docker compose --env-file .env -f generated/compose.yml up -d --build --remove-orphans
+docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans
 ```
 
 The first command renders `cameras.yaml` into `generated/` in the tool image (Docker only, no Python
 on the host; `tools/compose.yml` sits in its own folder so the stack's `.env` never renames it). The
-second builds the images and starts every copy; `logs -f [service]` and `down` take the same
-`--env-file .env -f generated/compose.yml`. On a Linux host the rendered files belong to root, as
+second pulls the published images and starts every copy (with `--build`, it builds them from this
+checkout instead: each service keeps its build folder, also used when an image cannot be pulled);
+`logs -f [service]` and `down` take the same `--env-file .env -f generated/compose.yml`. On a Linux host the rendered files belong to root, as
 with `just render`; add `--user "$(id -u):$(id -g)"` after `run` to keep them yours.
 
 Portainer cannot run the render, and a Git-repository stack cannot work here: Portainer documents
@@ -101,13 +117,14 @@ that path:
 
 ```sh
 docker compose -f tools/compose.yml run --rm render cameras.yaml generated --env=.env --host-dir=/opt/moonie-cams/generated
-docker compose --env-file .env -f generated/compose.yml build
+docker compose --env-file .env -f generated/compose.yml pull
 ```
 
 Then add a stack named as `COMPOSE_PROJECT_NAME` (default `moonie-cams`) with the web editor, paste
 `generated/compose.yml`, and load `.env` as its environment variables. Portainer may warn that a
 secret file does not exist (its compose looks inside its own container); the copy still gets it
-from the host. To update, render and build again, paste the new file and update the stack.
+from the host. To update, render and pull again (or `build`, from this checkout), paste the new file
+and update the stack.
 `just webeditor-check` proves it: it renders into a volume on the host, builds there, and deploys the
 compose text alone from an empty folder.
 
@@ -124,8 +141,15 @@ webhook container (`<project>-cams-webhook-1`) are then its own; camera names mu
 between stacks, since each copy's container is `cams-<name>`.
 
 `just check` lints and runs every test, renders the example and validates it with `docker compose config`.
-`just ci` runs `just check` and is the merge gate, and the only CI: there is no hosted pipeline, and a
-change merges only on a green local `just ci`.
+`just ci` runs `just lint-workflows` (actionlint and ShellCheck on `.github/`) and `just check`, and is the
+merge gate: GitHub Actions runs the same `just ci` on every push to `main` and every pull request, on an arm64
+Linux runner (`.github/workflows/ci.yml`), and a change merges only on a green `just ci`.
+
+A `vX.Y.Z` tag on `main`, equal to `VERSION` in `app.py`, runs the same gate, then publishes every image of
+`PUBLISHED_IMAGES` in `app.py` (`just images` lists them) for linux/amd64 and linux/arm64, and opens the GitHub
+release (`.github/workflows/release.yml`). A published tag is never pushed again: the renderer is tagged with the
+release, which fails if that tag exists; go2rtc, the proxy, the sentinel and the webhook service carry their own
+tags, bumped whenever their folder changes, and a release skips one whose tag is already published.
 
 Before publishing a fork or a change, `just privacy-check` scans every tracked file for the words that
 would identify your own deployment (host names, domains, room or camera names, address ranges). Keep that
@@ -745,13 +769,15 @@ with one line naming the file, never its value:
 secret FRONT_SOURCE_PASSWORD holds a character go2rtc's config cannot hold (" \, a control character such as a tab or an inner newline, or a Unicode space such as a no-break space); change it
 ```
 
-No binary or image is downloaded prebuilt. `go2rtc/Dockerfile` clones go2rtc at tag v1.9.15,
+The published go2rtc image is built this way too, by the release workflow; nothing else in it comes
+prebuilt. `go2rtc/Dockerfile` clones go2rtc at tag v1.9.15,
 checks the full commit, applies every `go2rtc/*.patch` in sorted order (a patch that does not apply
 fails the build; a new patch is just a new file there), runs the patched packages' Go tests (a
 failing test fails the build), builds it with the pinned official Go image, and copies the
 binary into the pinned upstream go2rtc image (ffmpeg and the rest unchanged). `app.py render` copies
-`go2rtc/` next to the compose file, which builds it as `moonie-cams-go2rtc:1.9.15-p7`. The licence
-and what the patch changes are in `go2rtc/NOTICE`.
+`go2rtc/` next to the compose file, which pulls `ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p7`,
+or builds it under that name when it cannot be pulled. The licence and what the patch changes are in
+`go2rtc/NOTICE`.
 
 `just go2rtc` builds the image (`just go2rtc linux/amd64` for an x86_64 host); `just onvif-check`
 builds it and checks GetProfiles: the env values with no client, then the stream's own size and

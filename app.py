@@ -26,19 +26,36 @@ from urllib.parse import urlsplit
 
 import yaml
 
+# This release of Moonie-Cams; a vX.Y.Z tag publishes it (.github/workflows/release.yml) and must match it.
+VERSION = "1.0.1"
+# Where every image below is published, for linux/amd64 and linux/arm64. The rendered compose file names
+# these images and keeps each one's build folder, so compose pulls an image, or builds it when it cannot.
+REGISTRY = "ghcr.io/lunacreatoris"
 # go2rtc built from source by go2rtc/Dockerfile (upstream 1.9.15 plus every go2rtc/*.patch, on
-# the pinned upstream image). Bump the -pN suffix whenever the Dockerfile or a patch changes.
-GO2RTC_IMAGE = "moonie-cams-go2rtc:1.9.15-p7"
+# the pinned upstream image). Bump the -pN suffix whenever the Dockerfile or a patch changes: a
+# published tag is never pushed again, so an unbumped change would never reach the registry.
+GO2RTC_IMAGE = f"{REGISTRY}/moonie-cams-go2rtc:1.9.15-p7"
 GO2RTC_DIR = Path(__file__).resolve().parent / "go2rtc"
 # The ONVIF proxy of mode proxy, built by proxy/Dockerfile. Bump the tag whenever proxy/ changes.
-PROXY_IMAGE = "moonie-cams-onvif-proxy:9"
+PROXY_IMAGE = f"{REGISTRY}/moonie-cams-onvif-proxy:9"
 PROXY_DIR = Path(__file__).resolve().parent / "proxy"
 # The state sentinel next to every copy, built by sentinel/Dockerfile. Bump the tag whenever sentinel/ changes.
-SENTINEL_IMAGE = "moonie-cams-sentinel:3"
+SENTINEL_IMAGE = f"{REGISTRY}/moonie-cams-sentinel:3"
 SENTINEL_DIR = Path(__file__).resolve().parent / "sentinel"
 # The webhook service of a compose project, built by webhook/Dockerfile. Bump the tag whenever webhook/ changes.
-WEBHOOK_IMAGE = "moonie-cams-webhook:2"
+WEBHOOK_IMAGE = f"{REGISTRY}/moonie-cams-webhook:2"
 WEBHOOK_DIR = Path(__file__).resolve().parent / "webhook"
+# The tool image that renders cameras.yaml (Dockerfile at the root), as tools/compose.yml runs it. Tagged
+# with the release, as it changes with app.py.
+TOOLS_IMAGE = f"{REGISTRY}/moonie-cams-tools:{VERSION}"
+# Every image a release publishes, and the folder it is built from
+PUBLISHED_IMAGES = {
+    GO2RTC_IMAGE: "go2rtc",
+    PROXY_IMAGE: "proxy",
+    SENTINEL_IMAGE: "sentinel",
+    WEBHOOK_IMAGE: "webhook",
+    TOOLS_IMAGE: ".",
+}
 # Its service name. It has no container_name: compose names it <project>-cams-webhook-1, so two
 # projects on one host never collide.
 WEBHOOK_SERVICE = "cams-webhook"
@@ -872,6 +889,19 @@ def render(
     path.write_text(text, encoding="utf-8", newline="\n")
     written.append(path)
     return written
+
+
+def published_images() -> list[dict]:
+    """The images a release publishes, as its workflow reads them (`just images`): the repository, its short
+    name, the tag, the build folder, and whether the tag is the release's own. A release fails when its own tag
+    is already published; a component whose own tag is (it has not changed since) is skipped, never pushed again."""
+    images = []
+    for ref, folder in PUBLISHED_IMAGES.items():
+        image, tag = ref.rsplit(":", 1)
+        images.append(
+            {"image": image, "name": image.rsplit("/", 1)[1], "tag": tag, "context": folder, "release": tag == VERSION}
+        )
+    return images
 
 
 def main(argv: list[str]) -> int:

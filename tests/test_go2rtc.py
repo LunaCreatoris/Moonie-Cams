@@ -51,10 +51,10 @@ def test_onvif_reboot_is_refused_in_the_patch():
 
 def test_image_tag_is_the_same_everywhere():
     tag = app.GO2RTC_IMAGE
-    assert tag == "moonie-cams-go2rtc:1.9.15-p7"
+    assert tag == "ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p7"
     assert f'go2rtc_image := "{tag}"' in (ROOT / "justfile").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert set(re.findall(r"moonie-cams-go2rtc:[\w.-]+", readme)) == {tag}
+    assert set(re.findall(r"[\w./-]*moonie-cams-go2rtc:[\w.-]+", readme)) == {tag}
 
 
 def test_onvif_identity_patch_is_built():
