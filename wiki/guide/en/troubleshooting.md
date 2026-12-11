@@ -41,6 +41,16 @@ the copies afresh. See also [Tested setups](tested-setups.md#unifi-protect-quirk
 
 **The fix**: remove the camera from the client and add it again. See [Add to a client](onvif-clients.md).
 
+## The client is refused: not authorized {#not-authorized}
+
+**What you see**: after an upgrade, an ONVIF client no longer adds the copy or shows it offline with a login error,
+or a browser asks for a password for the MJPEG or HLS stream.
+
+**The cause**: every output asks for the copy's account, and this client gives none, or another one.
+
+**The fix**: give the client the user `cams` and the password of `secrets/NAME_OUTPUT_PASSWORD` (in proxy mode, the
+real camera's account). See [Upgrade an install](onvif-clients.md#upgrade-output-auth).
+
 ## More help {#more-help}
 
 The known limits are in the

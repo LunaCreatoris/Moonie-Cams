@@ -87,8 +87,9 @@ Un mot de passe ne s'écrit jamais dans `cameras.yaml` : on y met `${CLE}`, et l
 `secrets/CLE`, seul, sans guillemets.
 
 - `secrets/ENTREE_SOURCE_PASSWORD` : le mot de passe que la copie donne à la vraie caméra, celui de son compte.
-- `secrets/ENTREE_OUTPUT_PASSWORD` : le mot de passe du compte RTSP de la copie (utilisateur `cams`), que les clients donnent
-  à la copie.
+- `secrets/ENTREE_OUTPUT_PASSWORD` : le mot de passe du compte de la copie (utilisateur `cams`), que les clients donnent
+  à la copie pour chaque sortie : RTSP, ONVIF, MJPEG, HLS, WebRTC et l'image fixe. Chaque caméra qui a une sortie en a
+  besoin, sauf en mode proxy, où les clients donnent le compte de la vraie caméra.
 
 Les caractères `@`, `^`, `:` et `/` sont acceptés. Seuls `"`, `\`, les caractères de contrôle et les espaces
 Unicode (comme l'espace insécable) sont refusés : la copie s'arrête alors avec une ligne qui nomme le fichier, jamais

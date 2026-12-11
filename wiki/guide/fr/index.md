@@ -18,6 +18,15 @@ Tout le travail vidéo est fait par [go2rtc](https://github.com/AlexxIT/go2rtc),
 propre conteneur go2rtc et sa propre adresse sur le réseau local. Cams ne fait que transformer un fichier `cameras.yaml` en une configuration par caméra et un fichier
 compose. Rien n'est enregistré ni stocké.
 
+## Qui peut lire une copie {#security}
+
+Chaque sortie d'une copie demande son compte, par défaut : RTSP, ONVIF, MJPEG, HLS, WebRTC et l'image fixe. C'est
+l'utilisateur `cams` avec le mot de passe de `secrets/NOM_OUTPUT_PASSWORD`, ou le compte de la vraie caméra en
+[mode proxy](proxy-mode.md). Sans lui, un visiteur du réseau local voit seulement que la copie existe, son heure et
+l'adresse de ses services ONVIF, comme le prévoit la norme ONVIF : ni image, ni flux. Rien n'est chiffré : gardez les
+copies sur un réseau réservé aux caméras, avec un mot de passe solide. Voir
+[Le compte des sorties](onvif-clients.md#output-account).
+
 ## Les trois modes {#modes}
 
 - **Par défaut** : la caméra ressort dans d'autres formats (ONVIF, RTSP, MJPEG, HLS, WebRTC, RTMP). Une source MJPEG
@@ -34,7 +43,8 @@ Dans tous les modes, une copie s'éteint tant que sa caméra est hors ligne, et 
 
 - [Démarrer](getting-started.md) : décrire les caméras, ranger les mots de passe, lancer les copies avec Docker
   Compose, Portainer ou just.
-- [Ajouter à un client](onvif-clients.md) : l'ajout par adresse IP, ce que le client voit, la lecture en RTSP.
+- [Ajouter à un client](onvif-clients.md) : l'ajout par adresse IP, le compte des sorties, la mise à jour d'une
+  installation, ce que le client voit, la lecture en RTSP.
 - [Le mode proxy](proxy-mode.md) : partager une caméra ONVIF, l'arbitrage du pan-tilt et le journal.
 - [Le mode copie](copy-mode.md) : un flux partagé par plusieurs clients.
 - [Le miroir d'état](state-mirror.md) : une copie hors ligne quand sa caméra l'est.

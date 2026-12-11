@@ -1,6 +1,6 @@
 ---
 title: Add to a client
-description: Add a copy to an ONVIF client by its IP address, what the client sees afterwards, and read its stream over RTSP.
+description: Add a copy to an ONVIF client by its IP address, the account every output asks for, what the client sees afterwards, and read its stream over RTSP.
 order: 2
 ---
 
@@ -17,6 +17,9 @@ order: 2
 2. Give the copy's account:
     - in default or copy mode: the user `cams` and the password from `secrets/NAME_OUTPUT_PASSWORD`;
     - in proxy mode: the real camera's account.
+
+The copy asks for this account for ONVIF as well as RTSP: the client must keep it for both. See
+[The outputs' account](#output-account).
 
 Cams does no WS-Discovery: a copy does not always show up in the client's search on its own, but adding by IP
 address always works.
@@ -37,6 +40,39 @@ Clients actually tried, with their steps, are described in [Tested setups](teste
 Some clients keep the profile values they saw when the camera was added. If the streams, the size or the bitrate
 change, remove the camera from the client and add it again. See
 [Troubleshooting](troubleshooting.md#cached-profile-values).
+
+## The outputs' account {#output-account}
+
+Every output asks for the copy's account: the user `cams` (or `output_user`) and the password of
+`secrets/NAME_OUTPUT_PASSWORD`, or the real camera's account in proxy mode.
+
+| Output | How the client gives the account |
+|---|---|
+| ONVIF | WS-Security or HTTP Digest, as with a real ONVIF camera |
+| RTSP | in the address, `rtsp://cams:PASSWORD@IP:554/NAME` |
+| MJPEG, HLS, snapshot | HTTP Basic or Digest: the client's user and password fields, or the address `http://cams:PASSWORD@IP/api/stream.mjpeg?src=NAME` |
+| WebRTC | HTTP Basic or Digest on the opening exchange; the picture only flows after it |
+
+Without the account, a copy only answers the ONVIF calls the standard opens to everyone (the clock, the services, the
+host name): a client uses them to set its clock before it logs in.
+
+For a client that cannot log in at all (an MJPEG picture on a display page), `output_auth: false` on that camera
+opens ONVIF, MJPEG, HLS, WebRTC and the snapshot to the whole local network again; RTSP keeps its account. The render
+warns about it each time. Only do it on a network that trusted devices alone reach.
+
+## Upgrade an install {#upgrade-output-auth}
+
+Before this version, ONVIF and the HTTP outputs asked for no account. Before you start the copies again:
+
+1. Create `secrets/NAME_OUTPUT_PASSWORD` for each camera that had none, even one with only MJPEG, HLS or WebRTC
+   outputs. Without this file, Docker Compose does not start the copy.
+2. In each ONVIF client (a recorder, Home Assistant's ONVIF integration, ONVIF Device Manager), check that the camera
+   has the user `cams` and the password of `secrets/NAME_OUTPUT_PASSWORD` (in proxy mode, the real camera's account).
+   A client that already gave this account for RTSP has nothing to change. Otherwise, edit the camera in the client,
+   or remove it and add it again with this account. In Home Assistant: Settings > Devices & services > ONVIF > the
+   camera > Reconfigure.
+3. Give the same account to every MJPEG, HLS, WebRTC or snapshot client: a browser, a dashboard card, a recorder.
+4. Start the copies again, then check in each client that the picture comes back.
 
 ## Read the stream over RTSP {#read-over-rtsp}
 

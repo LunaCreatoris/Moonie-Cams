@@ -33,7 +33,9 @@ cameras:
 
 - `onvif_url` is the real camera's ONVIF address, with no account and no path. Without a port, it is port 80; add
   the camera's own if it is another one.
-- One account: clients give the copy the real camera's account, for ONVIF and RTSP alike.
+- One account: clients give the copy the real camera's account, for ONVIF, RTSP, MJPEG, HLS, WebRTC and the
+  snapshot. The proxy checks it itself before it relays a call: a call without this account never reaches the
+  camera, except those the ONVIF standard opens to everyone (the clock, the services).
 - The proxy answers on ports 80 and 2020. In this mode, go2rtc's API (MJPEG, HLS, WebRTC) moves to port 1984.
 
 A camera set up step by step in proxy mode is described in [Tested setups](tested-setups.md#tapo).

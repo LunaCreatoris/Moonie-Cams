@@ -44,6 +44,16 @@ anciennes valeurs.
 **La solution** : retirez la caméra du client et ajoutez-la de nouveau. Voir
 [Ajouter à un client](onvif-clients.md).
 
+## Le client est refusé : non autorisé {#not-authorized}
+
+**Ce qu'on voit** : après une mise à jour, un client ONVIF n'ajoute plus la copie ou la montre hors ligne avec une
+erreur d'identification, ou un navigateur demande un mot de passe pour le flux MJPEG ou HLS.
+
+**La cause** : chaque sortie demande le compte de la copie, et ce client n'en donne aucun, ou un autre.
+
+**La solution** : donnez au client l'utilisateur `cams` et le mot de passe de `secrets/NOM_OUTPUT_PASSWORD` (en mode
+proxy, le compte de la vraie caméra). Voir [Mettre à jour une installation](onvif-clients.md#upgrade-output-auth).
+
 ## Plus d'aide {#more-help}
 
 Les limites connues sont dans la section
