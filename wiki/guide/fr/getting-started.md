@@ -34,7 +34,7 @@ ne reçoit que ce dont son rôle a besoin :
 |----------------------|---------------|------------------------------------------------------------------|------------------------------------------|
 | `cams-NOM`           | `go2rtc`      | la copie de la caméra                                            | ceux de Docker par défaut                |
 | `cams-NOM-onvif`     | `onvif-proxy` | le proxy ONVIF du [mode proxy](proxy-mode.md)                    | `NET_BIND_SERVICE` seul, racine en lecture seule |
-| `cams-NOM-mirror`    | `sentinel`    | le [miroir d'état](state-mirror.md), et l'alerte du webhook      | `NET_ADMIN` seul, racine en lecture seule |
+| `cams-NOM-mirror`    | `sentinel`    | le [miroir d'état](state-mirror.md), et l'alerte du webhook      | `NET_ADMIN` seul (plus `SETUID` et `SETGID` avec un webhook, pour lancer l'envoi sous nobody), racine en lecture seule |
 | (ponctuel)           | `render`      | le [rendu](#render)                                              | aucun, sans réseau                       |
 
 ## Récupérer le dépôt {#get-the-repository}

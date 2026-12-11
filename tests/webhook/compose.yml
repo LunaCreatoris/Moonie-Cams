@@ -53,7 +53,7 @@ services:
     network_mode: service:cam
     depends_on: [cam, receiver]
     cap_drop: [ALL]
-    cap_add: [NET_ADMIN]
+    cap_add: [NET_ADMIN, SETGID, SETUID]
     read_only: true
     security_opt: ["no-new-privileges:true"]
     environment:
@@ -63,6 +63,8 @@ services:
       CAMERA: cam
       CAMS_WEBHOOK_URL: http://receiver:8080/webhook/check
       CAMS_WEBHOOK_ON_START: "false"
+      # The fake receiver speaks plain HTTP on an internal test network: the opt-in a token over http:// needs
+      CAMS_WEBHOOK_INSECURE: "true"
       WEBHOOK_HOST: moonie-cams-webhook-check
     secrets:
       - source: cams_webhook_token

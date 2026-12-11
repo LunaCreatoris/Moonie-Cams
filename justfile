@@ -71,7 +71,7 @@ privacy-check: tools
 image platform="":
     docker build {{ if platform == "" { "" } else { "--platform " + platform } }} -t {{image}} .
 
-# Check that each role starts only what it should: unknown roles and arguments refused, webhook never as root, nft only with NET_ADMIN
+# Check that each role starts only what it should: unknown roles and arguments refused, nft only with NET_ADMIN, the webhook sender as 65534 with no capability
 roles-check: image
     docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v {{quote(justfile_directory() / "tests" / "roles_check")}}:/check:ro -e IMAGE={{image}} {{docker_cli}} sh /check/check.sh
 

@@ -277,19 +277,55 @@ def test_a_failing_record_never_stops_the_probes_or_nft():
     assert applied == [True, False, True]
 
 
-def main_with(monkeypatch, env, record_calls):
-    monkeypatch.setattr(sentinel, "apply", lambda online, addrs: None)
+def test_loop_ticks_each_round_and_a_failing_tick_never_stops_it():
+    up = (True, {"192.0.2.2"})
+    ticks, probes, applied = [], [up, up, up], []
+
+    def tick():
+        ticks.append(1)
+        raise RuntimeError("boom")
+
+    def probe(host, port):
+        if not probes:
+            raise Stop
+        return probes.pop(0)
+
+    with pytest.raises(Stop):
+        sentinel.loop(
+            "192.0.2.2",
+            554,
+            554,
+            probe=probe,
+            reachable=lambda port: True,
+            apply=lambda online, addrs: applied.append(online),
+            sleep=lambda seconds: None,
+            log=lambda line: None,
+            tick=tick,
+        )
+    assert len(ticks) == 3 and applied == [True]
+
+
+def main_with(monkeypatch, env, record_calls, events=None):
+    events = events if events is not None else []
+    monkeypatch.setattr(sentinel, "apply", lambda online, addrs: events.append(("apply", online)))
     monkeypatch.setattr(sentinel.signal, "signal", lambda *a: None)
     seen = {}
 
-    def loop(host, port, watch, record):
-        seen["record"] = record
+    def loop(host, port, watch, record, tick):
+        seen["record"], seen["tick"] = record, tick
         for online in record_calls:
             record(online)
         raise SystemExit(0)
 
     monkeypatch.setattr(sentinel, "loop", loop)
-    for key in ("CAMS_WEBHOOK_URL", "CAMS_WEBHOOK_ON_START", "WEBHOOK_HOST", "CAMERA", "TOKEN_FILE"):
+    for key in (
+        "CAMS_WEBHOOK_URL",
+        "CAMS_WEBHOOK_ON_START",
+        "CAMS_WEBHOOK_INSECURE",
+        "WEBHOOK_HOST",
+        "CAMERA",
+        "TOKEN_FILE",
+    ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("MIRROR_HOST", "192.0.2.2")
     monkeypatch.setenv("MIRROR_PORT", "554")
@@ -297,26 +333,49 @@ def main_with(monkeypatch, env, record_calls):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     assert sentinel.main() == 0
-    return seen["record"]
+    return seen["record"], seen["tick"]
 
 
-def test_without_a_url_the_sentinel_builds_no_notifier(monkeypatch):
+def test_without_a_url_the_sentinel_builds_no_sender(monkeypatch):
     built = []
-    monkeypatch.setattr(sentinel.webhook.Notifier, "__init__", lambda *a, **k: built.append(a))
-    record = main_with(monkeypatch, {}, [True, False])
-    assert built == [] and not isinstance(record, sentinel.webhook.Notifier)
+    monkeypatch.setattr(sentinel.webhook.Sender, "__init__", lambda *a, **k: built.append(a))
+    record, _ = main_with(monkeypatch, {}, [True, False])
+    assert built == [] and not isinstance(record, sentinel.webhook.Sender)
 
 
-def test_with_a_url_the_sentinel_hands_each_change_to_its_notifier(monkeypatch, tmp_path):
-    record = main_with(
-        monkeypatch,
-        {
-            "CAMS_WEBHOOK_URL": "http://192.0.2.50:8080/hook",
-            "CAMERA": "c100",
-            "WEBHOOK_HOST": "moonie-cams",
-            "TOKEN_FILE": str(tmp_path / "none"),
-        },
-        [],
-    )
-    assert isinstance(record, sentinel.webhook.Notifier)
+HOOK = {"CAMS_WEBHOOK_URL": "http://192.0.2.50:8080/hook", "CAMERA": "c100", "WEBHOOK_HOST": "moonie-cams"}
+
+
+def test_with_a_url_the_sentinel_starts_its_sender_and_stops_it_after_opening_the_copy(monkeypatch, tmp_path):
+    events = []
+    monkeypatch.setattr(sentinel.webhook.Sender, "start", lambda self: events.append("start"))
+    monkeypatch.setattr(sentinel.webhook.Sender, "stop", lambda self: events.append("stop"))
+    record, tick = main_with(monkeypatch, {**HOOK, "TOKEN_FILE": str(tmp_path / "none")}, [], events)
+    assert isinstance(record, sentinel.webhook.Sender)
     assert (record.camera, record.source) == ("c100", "192.0.2.2:554")
+    assert tick == record.check
+    # The copy is opened first: nothing the sender does can keep it closed
+    assert events == ["start", ("apply", True), "stop"]
+
+
+@pytest.mark.parametrize("broken", ["notifier", "start"])
+def test_a_webhook_that_cannot_start_leaves_the_sentinel_running_without_it(monkeypatch, tmp_path, capsys, broken):
+    def boom(*args, **kwargs):
+        raise OSError(24, "Too many open files")
+
+    if broken == "notifier":
+        monkeypatch.setattr(sentinel.webhook, "notifier", boom)
+    else:
+        monkeypatch.setattr(sentinel.webhook.Sender, "start", boom)
+    record, tick = main_with(monkeypatch, {**HOOK, "TOKEN_FILE": str(tmp_path / "none")}, [True, False])
+    assert not isinstance(record, sentinel.webhook.Sender)
+    tick()
+    assert "webhook off: cannot start it (OSError)" in capsys.readouterr().out
+
+
+def test_an_invalid_url_leaves_the_sentinel_running_without_a_webhook(monkeypatch, tmp_path, capsys):
+    record, _ = main_with(
+        monkeypatch, {"CAMS_WEBHOOK_URL": "http://[::1", "TOKEN_FILE": str(tmp_path / "none")}, [True]
+    )
+    assert not isinstance(record, sentinel.webhook.Sender)
+    assert "webhook off: CAMS_WEBHOOK_URL is not a valid URL" in capsys.readouterr().out

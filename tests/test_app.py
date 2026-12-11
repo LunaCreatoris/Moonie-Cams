@@ -994,7 +994,9 @@ def test_the_mirror_check_runs_the_sentinel_as_the_rendered_compose_does(tmp_pat
 # Webhook support: each sentinel posts its own camera's state changes (sentinel/webhook.py).
 
 HOOK_ENV = {"CAMS_WEBHOOK_URL": "http://n8n:5678/webhook/abc"}
-HOOK_KEYS = {"CAMS_WEBHOOK_URL", "CAMS_WEBHOOK_ON_START", "WEBHOOK_HOST"}
+HOOK_KEYS = {"CAMS_WEBHOOK_URL", "CAMS_WEBHOOK_ON_START", "CAMS_WEBHOOK_INSECURE", "WEBHOOK_HOST"}
+# A token over https://, which needs no opt-in
+SECURE_ENV = {"CAMS_WEBHOOK_URL": "https://n8n/webhook/abc"}
 
 
 def render_env(tmp_path: Path, env: dict, cameras: list[dict] | None = None) -> dict:
@@ -1030,10 +1032,13 @@ def test_with_a_url_every_sentinel_posts_its_own_changes(tmp_path):
             # Taken from .env by docker compose: the URL never lands in the rendered folder
             "CAMS_WEBHOOK_URL": "${CAMS_WEBHOOK_URL:-}",
             "CAMS_WEBHOOK_ON_START": "${CAMS_WEBHOOK_ON_START:-false}",
+            "CAMS_WEBHOOK_INSECURE": "${CAMS_WEBHOOK_INSECURE:-false}",
             "WEBHOOK_HOST": "moonie-cams",
         }
-        # The sentinel keeps its own hardening: NET_ADMIN only, a read-only root, nothing writable
-        assert (mirror["cap_add"], mirror["read_only"]) == (["NET_ADMIN"], True)
+        # The sentinel keeps its own hardening, a read-only root and nothing writable, plus SETUID and SETGID only
+        # to fork its sender as nobody (sentinel/webhook.py)
+        assert (mirror["cap_add"], mirror["read_only"]) == (["NET_ADMIN", "SETGID", "SETUID"], True)
+        assert mirror["cap_drop"] == ["ALL"]
         assert "volumes" not in mirror and "networks" not in mirror
     assert "abc" not in (tmp_path / "out" / "compose.yml").read_text(encoding="utf-8")
 
@@ -1058,6 +1063,74 @@ def test_a_url_must_be_http(tmp_path, url):
         render_env(tmp_path, {**HOOK_ENV, "CAMS_WEBHOOK_URL": url})
     # Never echoed: its path is the webhook's secret
     assert "abc" not in str(err.value)
+
+
+@pytest.mark.parametrize("url", ["http://[::1", "http://[::1/webhook/abc", "http://n8n:99999/webhook/abc"])
+def test_an_invalid_url_is_a_clean_error(tmp_path, url, capsys):
+    with pytest.raises(app.ConfigError, match=r"\.env: CAMS_WEBHOOK_URL is not a valid URL") as err:
+        render_env(tmp_path, {**HOOK_ENV, "CAMS_WEBHOOK_URL": url})
+    assert "abc" not in str(err.value)
+    # From the command line: one error line, no traceback
+    (tmp_path / ".env").write_text(f"CAMS_WEBHOOK_URL={url}\n", encoding="utf-8")
+    cameras = write_cameras(
+        tmp_path,
+        [
+            {
+                "name": "cam",
+                "input": "rtsp",
+                "source": "rtsp://192.0.2.2/s1",
+                "outputs": ["onvif"],
+                "ip": "198.51.100.20",
+            }
+        ],
+    )
+    capsys.readouterr()
+    assert app.main(["render", str(cameras), str(tmp_path / "out2"), f"--env={tmp_path / '.env'}"]) == 1
+    assert capsys.readouterr().err == "error: .env: CAMS_WEBHOOK_URL is not a valid URL\n"
+
+
+CLEAR_WARNING = "warning: .env: CAMS_WEBHOOK_URL is http://"
+
+
+def with_token(tmp_path):
+    (tmp_path / "secrets").mkdir(exist_ok=True)
+    (tmp_path / "secrets" / app.WEBHOOK_TOKEN_KEY).write_text("t", encoding="utf-8")
+
+
+@pytest.mark.parametrize("insecure", [None, "", "false", "yes"])
+def test_a_token_over_http_is_refused_without_the_opt_in(tmp_path, insecure):
+    with_token(tmp_path)
+    env = HOOK_ENV if insecure is None else {**HOOK_ENV, "CAMS_WEBHOOK_INSECURE": insecure}
+    with pytest.raises(app.ConfigError, match="CAMS_WEBHOOK_INSECURE=true") as err:
+        render_env(tmp_path, env)
+    assert "in clear" in str(err.value) and "abc" not in str(err.value)
+
+
+def test_a_token_over_http_renders_with_the_opt_in_and_a_warning(tmp_path, capsys):
+    with_token(tmp_path)
+    compose = render_env(tmp_path, {**HOOK_ENV, "CAMS_WEBHOOK_INSECURE": "true"})
+    assert compose["services"]["cam-cam-mirror"]["secrets"] == [
+        {"source": "cams_webhook_token", "target": "CAMS_WEBHOOK_TOKEN"}
+    ]
+    err = capsys.readouterr().err
+    assert CLEAR_WARNING in err and "the token" in err and "abc" not in err
+
+
+def test_http_without_a_token_renders_with_a_warning(tmp_path, capsys):
+    render_env(tmp_path, HOOK_ENV)
+    err = capsys.readouterr().err
+    assert CLEAR_WARNING in err and "in clear" in err and "abc" not in err
+
+
+def test_https_renders_without_a_warning(tmp_path, capsys):
+    with_token(tmp_path)
+    render_env(tmp_path, SECURE_ENV)
+    assert "CAMS_WEBHOOK_URL" not in capsys.readouterr().err
+
+
+def test_without_a_webhook_the_sentinel_keeps_net_admin_only(tmp_path):
+    mirror = render_env(tmp_path, {})["services"]["cam-cam-mirror"]
+    assert mirror["cap_add"] == ["NET_ADMIN"]
 
 
 def test_the_old_webhook_network_is_ignored_with_a_warning(tmp_path, capsys):
@@ -1086,12 +1159,12 @@ def test_no_sentinel_means_no_webhook(tmp_path):
 
 
 def test_the_token_secret_is_mounted_into_each_sentinel_only_when_its_file_exists(tmp_path):
-    compose = render_env(tmp_path, HOOK_ENV)
+    compose = render_env(tmp_path, SECURE_ENV)
     assert "secrets" not in compose["services"]["cam-cam-mirror"]
     assert "cams_webhook_token" not in compose.get("secrets", {})
     (tmp_path / "secrets").mkdir()
     (tmp_path / "secrets" / "CAMS_WEBHOOK_TOKEN").write_text("t", encoding="utf-8")
-    compose = render_env(tmp_path, HOOK_ENV)
+    compose = render_env(tmp_path, SECURE_ENV)
     service = compose["services"]["cam-cam-mirror"]
     assert service["secrets"] == [{"source": "cams_webhook_token", "target": "CAMS_WEBHOOK_TOKEN"}]
     assert compose["secrets"]["cams_webhook_token"] == {"file": "../secrets/CAMS_WEBHOOK_TOKEN"}
@@ -1220,12 +1293,13 @@ def test_env_example_lists_the_webhook_keys():
     env = app.read_env(ROOT / ".env.example")
     assert env["CAMS_WEBHOOK_URL"] == "" and "CAMS_WEBHOOK_NETWORK" not in env
     assert env["CAMS_WEBHOOK_ON_START"] == "false"
+    assert env["CAMS_WEBHOOK_INSECURE"] == "false"
 
 
 def test_the_webhook_check_runs_the_sentinel_as_the_rendered_compose_does(tmp_path):
     (tmp_path / "secrets").mkdir()
     (tmp_path / "secrets" / app.WEBHOOK_TOKEN_KEY).write_text("t", encoding="utf-8")
-    rendered = render_env(tmp_path, HOOK_ENV)["services"]["cam-cam-mirror"]
+    rendered = render_env(tmp_path, {**HOOK_ENV, "CAMS_WEBHOOK_INSECURE": "true"})["services"]["cam-cam-mirror"]
     check = yaml.safe_load((ROOT / "tests" / "webhook" / "compose.yml").read_text(encoding="utf-8"))
     checked = check["services"]["cam-mirror"]
     for key in ("cap_drop", "cap_add", "read_only", "security_opt", "restart", "command", "secrets"):
@@ -1265,7 +1339,7 @@ def test_host_dir_names_the_webhook_token_by_its_host_path(tmp_path):
     (tmp_path / "secrets" / app.WEBHOOK_TOKEN_KEY).write_text("token", encoding="utf-8")
     cam = {"name": "cam", "input": "rtsp", "source": "rtsp://192.0.2.2/s1", "outputs": ["onvif"], "ip": "198.51.100.20"}
     out = tmp_path / "out"
-    app.render(write_cameras(tmp_path, [cam]), out, env=HOOK_ENV, host_dir="/srv/cams/out")
+    app.render(write_cameras(tmp_path, [cam]), out, env=SECURE_ENV, host_dir="/srv/cams/out")
     compose = yaml.safe_load((out / "compose.yml").read_text(encoding="utf-8"))
     assert compose["secrets"]["cams_webhook_token"] == {"file": "/srv/cams/secrets/CAMS_WEBHOOK_TOKEN"}
 

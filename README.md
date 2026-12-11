@@ -155,7 +155,8 @@ never pushed again: the image is tagged with the release, which fails if that ta
 `just roles-check` builds the image and proves each container still gets only its own role: an unknown role or
 an argument is refused, the sentinel runs as PID 1 with `NET_ADMIN` only and stops on SIGTERM, go2rtc runs
 under tini, `nft` works with `NET_ADMIN` and fails without it, no file in the image is setuid or carries a
-capability, and the render role runs as any user with no capability and no network.
+capability, the render role runs as any user with no capability and no network, and with a webhook the process
+that posts runs as user 65534 with no capability (and sends nothing when it cannot drop them).
 
 Before publishing a fork or a change, `just privacy-check` scans every tracked file for the words that
 would identify your own deployment (host names, domains, room or camera names, address ranges). Keep that
@@ -323,7 +324,8 @@ answering ONVIF, and an ONVIF client shows it online with no picture.
   client's connection is never a reply to the copy, so one opened before the copy closed goes
   silent too. **Open** means no table at all.
 - **NET_ADMIN, in the copy's namespace only.** The sentinel runs with `network_mode:
-  service:cam-<name>`, every capability dropped but `NET_ADMIN`, a read-only root and
+  service:cam-<name>`, every capability dropped but `NET_ADMIN` (plus `SETUID` and `SETGID` with a
+  webhook, to start its sender as nobody: see "Webhook support"), a read-only root and
   `no-new-privileges`. That capability reaches the one network namespace it shares with its copy:
   never the host's, nor another copy's.
 - **go2rtc restarts.** A restarted go2rtc gets a new namespace, with no table. The sentinel notices
@@ -380,35 +382,57 @@ With a token, the request also carries `Authorization: Bearer <token>`.
    on that network. With macvlan, the Docker host itself is not reachable from there (see "Known
    limits"): run the endpoint on another machine, or add a macvlan shim on the host.
 2. In `.env`:
-   - `CAMS_WEBHOOK_URL`: that URL, `http://` or `https://`. Empty: off, and the render gives the
-     sentinels no webhook setting at all;
+   - `CAMS_WEBHOOK_URL`: that URL, preferably `https://` (see "On the camera network" below).
+     Empty: off, and the render gives the sentinels no webhook setting at all. A URL that does not
+     parse stops the render with an error, and turns the webhook off in a sentinel that gets it anyway;
    - `CAMS_WEBHOOK_ON_START`: `true` to also post the first state a sentinel sees when it starts
-     (default `false`: only changes are posted).
+     (default `false`: only changes are posted);
+   - `CAMS_WEBHOOK_INSECURE`: `true` only to send a token over `http://` (default `false`).
 3. Optional token: put it in `secrets/CAMS_WEBHOOK_TOKEN` (one line, printable ASCII, no space),
    and check it on the endpoint's side (header `Authorization`, value `Bearer <token>`). It is
-   mounted into each sentinel only when the file exists at `just render` and a URL is set.
+   mounted into each sentinel only when the file exists at `just render` and a URL is set. With an
+   `http://` URL, the render refuses it and each sentinel turns the webhook off, unless
+   `CAMS_WEBHOOK_INSECURE=true`.
 4. `just up`. `just logs cam-c100-mirror` shows one line per message sent.
 
 ### How it works
 
-- **Each sentinel posts its own changes.** At each change of its camera's state, the sentinel hands
-  the message to a worker thread, which posts it: a slow or failing endpoint never delays the probes
-  or the nft rules. Nothing is written to disk and no other container is involved.
+- **Each sentinel posts its own changes, through an unprivileged sender.** At start, the sentinel
+  forks a sender process that becomes user and group 65534 (nobody), with every capability cleared
+  and `no_new_privs`, before it opens any socket; one that cannot drop them sends nothing and the
+  webhook stays off. At each change, the sentinel writes one small fixed-size message to the sender
+  over a pipe, without waiting: a slow, failing or dead sender never delays the probes or the nft
+  rules. A sender that dies is restarted after a growing delay (1 s up to 5 min) and gets the latest
+  state it missed. The token is read by the sentinel and reaches the sender through the fork's
+  memory only, never in a command line or an environment. Nothing is written to disk and no other
+  container is involved.
 - **One start rule.** The first state a sentinel sees after it starts is only remembered, never
   posted, unless `CAMS_WEBHOOK_ON_START=true`; only the changes after that are posted. So a restart
   never repeats old news.
 - **No replay.** Changes while the endpoint is down are not replayed: the camera has a one-slot
   mailbox holding only its latest pending state, so a camera that flaps during an outage gives at
   most its latest state once the endpoint is back, and a state equal to the one last sent is dropped.
-- **Failures.** A post is tried 4 times (after 2, 5 then 10 s, 5 s timeout each), then logged and
-  dropped. A `4xx` answer other than `408` and `429` is final: logged and dropped at once, never
+- **Failures.** A post is tried 4 times (after 2, 5 then 10 s; each attempt 5 s per network
+  operation and 10 s in all, name resolution aside), then logged and dropped. A `4xx` answer other than `408` and `429` is final: logged and dropped at once, never
   retried. Redirects are not followed (they would carry the token elsewhere). The token and the
   URL's path (which often carries the endpoint's secret) are never logged.
-- **Small, in a privileged process.** The sentinel holds `NET_ADMIN` in its copy's namespace, so the
-  sending code stays small: Python's standard library, one POST of a few hundred bytes, the answer's
-  status only (its body is never read). The answer reaches a closed copy too, as a reply to a flow
+- **Small.** The sending code stays small: Python's standard library, one POST of a few hundred
+  bytes, the answer's status only (its body is never read), no proxy from the environment
+  (`http_proxy` and the like are ignored). The answer reaches a closed copy too, as a reply to a flow
   the copy opened. The URL comes from `.env` through docker compose and never lands in `generated/`.
 - The camera name `webhook` stays reserved (2.0's webhook container was `cams-webhook`).
+
+### On the camera network
+
+Each sentinel posts from its copy's address on the camera network, so the request crosses that
+network, and every device on it (each camera included) may see it. Over `http://`, anyone there
+can read the URL (whose path is often the endpoint's secret), each change and the token, and send
+forged changes to the endpoint. So:
+
+- use `https://` whenever the endpoint offers it;
+- `http://` without a token works, with a warning at render and in each sentinel's log;
+- `http://` with a token is refused (the render stops, a sentinel turns the webhook off) unless
+  `CAMS_WEBHOOK_INSECURE=true`, for an endpoint you trust the path to (an isolated network, a test).
 
 `just webhook-check` proves it: a fake camera, a stand-in copy, its sentinel and a fake endpoint on
 the camera's network. Nothing is posted at start; the camera is killed and the endpoint gets
@@ -701,7 +725,7 @@ container still runs one program, with only what its service grants:
 |------------------------------------------|---------------|--------------------------------------------|-----------------------------------------------------------|
 | `cam-<name>` (`cams-<name>`)             | `go2rtc`      | `check-secrets.sh`, then go2rtc, under tini | root, Docker's default capabilities, as upstream's image  |
 | `cam-<name>-onvif` (`cams-<name>-onvif`) | `onvif-proxy` | `proxy/onvif_proxy.py` (mode proxy)        | root, `NET_BIND_SERVICE` only, read-only root, `/tmp` tmpfs |
-| `cam-<name>-mirror` (`cams-<name>-mirror`) | `sentinel`  | `sentinel/sentinel.py`, with nft (and the webhook) | root, `NET_ADMIN` only, read-only root               |
+| `cam-<name>-mirror` (`cams-<name>-mirror`) | `sentinel`  | `sentinel/sentinel.py`, with nft (and the webhook's sender) | root, `NET_ADMIN` only (plus `SETUID`, `SETGID` with a webhook), read-only root; the sender: user 65534, no capability |
 | `tools/compose.yml` `render`             | `render`      | `app.py render ARGS...`                    | any user, no network                                      |
 
 The image is the pinned upstream go2rtc image's files (Alpine, Python, ffmpeg; copied without its `VOLUME`, so no

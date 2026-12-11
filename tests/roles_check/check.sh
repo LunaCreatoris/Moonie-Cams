@@ -12,6 +12,10 @@
 #    a capability or a setuid bit that would give a role more than its service grants.
 # 5. The render role runs as any user, with no capability, no network and a read-only root, and
 #    renders a stack that names this image and carries its build sources.
+# 6. With a webhook, the sentinel's sender (the child that posts) runs as 65534 with no capability
+#    in any set but the bounding one, and no_new_privs, while the sentinel keeps NET_ADMIN.
+# 7. Without SETUID and SETGID the sender cannot drop them: it sends nothing, the webhook stays off,
+#    and the sentinel goes on.
 set -eu
 
 image=${IMAGE:?IMAGE names the Moonie-Cams image}
@@ -113,3 +117,58 @@ case $rendered in
     *) fail "render did not name $image or copy its sources: $rendered" ;;
 esac
 echo "OK render runs unprivileged and names this image"
+
+# 6. The webhook sender: nobody, no capability. The sentinel (PID 1) forks it at start; it is the only
+#    process whose parent is PID 1. Nothing listens on the network (none), so it never posts.
+webhook_env="-e MIRROR_HOST=192.0.2.10 -e MIRROR_PORT=554 -e WATCH_PORT=1 -e CAMERA=rolecheck"
+webhook_env="$webhook_env -e CAMS_WEBHOOK_URL=http://192.0.2.50:8080/hook"
+# shellcheck disable=SC2086 # the environment options are split on purpose
+docker run -d --name "$name" --cap-drop ALL --cap-add NET_ADMIN --cap-add SETGID --cap-add SETUID --read-only \
+    --network none --security-opt no-new-privileges:true $webhook_env "$image" sentinel >/dev/null
+sleep 2
+sender=$(docker exec "$name" sh -c '
+for status in /proc/[0-9]*/status; do
+    if grep -q "^PPid:[[:space:]]*1$" "$status"; then
+        grep -E "^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapAmb|NoNewPrivs):" "$status"
+    fi
+done')
+expect() {
+    echo "$sender" | grep -Eq "^$1:[[:space:]]+$2\$" || {
+        docker logs "$name" >&2
+        fail "webhook sender: want $1 $2, got: $sender"
+    }
+}
+expect Uid "65534[[:space:]]+65534[[:space:]]+65534[[:space:]]+65534"
+expect Gid "65534[[:space:]]+65534[[:space:]]+65534[[:space:]]+65534"
+expect Groups ""
+expect CapInh 0000000000000000
+expect CapPrm 0000000000000000
+expect CapEff 0000000000000000
+expect CapAmb 0000000000000000
+expect NoNewPrivs 1
+# The sentinel itself: NET_ADMIN (bit 12), SETUID and SETGID (bits 7 and 6) to fork the sender, nothing else
+parent=$(docker exec "$name" grep "^CapEff:" /proc/1/status)
+echo "$parent" | grep -Eq "^CapEff:[[:space:]]+00000000000010c0$" || fail "the sentinel's capabilities: $parent"
+cleanup
+echo "OK the webhook sender runs as 65534 with no capability and no_new_privs; the sentinel keeps its own"
+
+# 7. No SETUID/SETGID: the sender cannot drop its privileges, sends nothing, the sentinel goes on
+# shellcheck disable=SC2086 # the environment options are split on purpose
+docker run -d --name "$name" --cap-drop ALL --cap-add NET_ADMIN --read-only --network none \
+    --security-opt no-new-privileges:true $webhook_env "$image" sentinel >/dev/null
+waited=0
+until docker logs "$name" 2>&1 | grep -q "the sender could not drop its privileges; not restarted"; do
+    waited=$((waited + 1))
+    [ "$waited" -lt 30 ] || { docker logs "$name" >&2; fail "the sender ran without dropping its privileges"; }
+    sleep 1
+done
+logs=$(docker logs "$name" 2>&1)
+case $logs in
+    *"webhook off: the sender cannot drop its privileges"*) ;;
+    *) fail "the sender did not say why it stopped: $logs" ;;
+esac
+case $logs in
+    *Traceback*) fail "the sentinel crashed: $logs" ;;
+esac
+cleanup
+echo "OK without SETUID and SETGID the webhook stays off and the sentinel goes on"

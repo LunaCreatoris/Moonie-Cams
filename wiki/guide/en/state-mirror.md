@@ -45,6 +45,16 @@ be reachable from there. Its setup is in the
 [Webhook support](https://github.com/LunaCreatoris/Moonie-Cams/blob/main/README.md#webhook-support) section of the
 README.
 
+The sending itself is done by a small process the sentinel starts at launch, as user 65534 (nobody) and with no
+special privilege. If it cannot give up its privileges, it sends nothing and the alert stays off; if it stops, the
+sentinel starts it again. Either way, the copy keeps being opened and closed as usual.
+
+The request crosses the cameras' network, and every device on that network can see it. Over `http://`, anyone there
+can read the address (whose path often serves as a secret), each change and the token, and send fake alerts. Prefer
+`https://`. Without a token, `http://` is still accepted, with a warning. With a token, `http://` is refused, at
+render and by each sentinel, unless you set `CAMS_WEBHOOK_INSECURE=true` in `.env`, to keep for an address on a
+separate network or for a test.
+
 The details are in the
 [State mirror](https://github.com/LunaCreatoris/Moonie-Cams/blob/main/README.md#state-mirror-a-copy-is-down-while-its-camera-is)
 section of the README.

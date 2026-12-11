@@ -44,6 +44,17 @@ l'adresse HTTP de votre choix chaque fois que sa caméra passe hors ligne ou rev
 réseau de la caméra : cette adresse doit être joignable depuis ce réseau. Sa mise en place est dans la section
 [Webhook support](https://github.com/LunaCreatoris/Moonie-Cams/blob/main/README.md#webhook-support) du README.
 
+L'envoi lui-même est fait par un petit processus que la sentinelle lance au démarrage, sous l'utilisateur 65534
+(nobody) et sans aucun droit particulier. S'il ne peut pas abandonner ses droits, il n'envoie rien et l'alerte reste
+coupée ; s'il s'arrête, la sentinelle le relance. Dans les deux cas, la copie continue d'être ouverte et fermée
+normalement.
+
+La requête traverse le réseau des caméras, et tout appareil de ce réseau peut la voir. En `http://`, on peut y lire
+l'adresse (dont le chemin sert souvent de secret), chaque changement et le jeton, et envoyer de fausses alertes.
+Préférez `https://`. Sans jeton, `http://` reste accepté, avec un avertissement. Avec un jeton, `http://` est refusé,
+au rendu comme par chaque sentinelle, sauf si vous indiquez `CAMS_WEBHOOK_INSECURE=true` dans `.env`, à réserver à
+une adresse sur un réseau à part ou à un essai.
+
 Le détail est dans la section
 [State mirror](https://github.com/LunaCreatoris/Moonie-Cams/blob/main/README.md#state-mirror-a-copy-is-down-while-its-camera-is)
 du README.
