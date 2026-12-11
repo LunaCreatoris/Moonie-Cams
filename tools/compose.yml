@@ -11,7 +11,7 @@ services:
     # The published tool image of this version (TOOLS_IMAGE in app.py), pulled when missing; built from the
     # Dockerfile at the repository root, as `just tools` builds it, when it cannot be pulled
     build: ..
-    image: ghcr.io/lunacreatoris/moonie-cams-tools:1.0.1
+    image: ghcr.io/lunacreatoris/moonie-cams-tools:2.0.0
     volumes:
       - ..:/work
     working_dir: /work

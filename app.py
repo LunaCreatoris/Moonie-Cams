@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 import yaml
 
 # This release of Moonie-Cams; a vX.Y.Z tag publishes it (.github/workflows/release.yml) and must match it.
-VERSION = "1.0.1"
+VERSION = "2.0.0"
 # Where every image below is published, for linux/amd64 and linux/arm64. The rendered compose file names
 # these images and keeps each one's build folder, so compose pulls an image, or builds it when it cannot.
 REGISTRY = "ghcr.io/lunacreatoris"
