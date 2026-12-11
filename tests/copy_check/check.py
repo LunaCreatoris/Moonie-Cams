@@ -2,14 +2,18 @@
 
 Plays two RTSP clients, one MJPEG and one HLS client against one copy of a test source, then
 freezes the MJPEG client, kills it and starts a new one. At each step it asserts that the
-other outputs keep flowing and that the source still sees exactly one connection.
+other outputs keep flowing and that the source still sees exactly one connection. Every HTTP
+output asks for the copy's account (output_auth): the check first proves that none answers
+without it, then gives it to every client.
 """
 
+import base64
 import json
 import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -24,12 +28,24 @@ SOURCE = "http://source:1984/api/streams?src=src"
 RTSP = f"rtsp://cams:{PASSWORD}@{CAM}:554/copycheck"
 MJPEG = f"http://{CAM}/api/stream.mjpeg?src=copycheck_mjpeg"
 HLS = f"http://{CAM}/api/stream.m3u8?src=copycheck"
+HLS_CLIENT = f"http://cams:{PASSWORD}@{CAM}/api/stream.m3u8?src=copycheck"
+BASIC = "Basic " + base64.b64encode(f"cams:{PASSWORD}".encode()).decode()
 SAMPLE = 4.0
 
 
 def get(url: str):
-    with urllib.request.urlopen(url, timeout=5) as response:
+    # The copy's account on the copy; the test source asks for none
+    headers = {"Authorization": BASIC} if f"//{CAM}/" in url else {}
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=5) as response:
         return json.load(response)
+
+
+def status_without_account(url: str) -> int:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return response.status
+    except urllib.error.HTTPError as err:
+        return err.code
 
 
 def wait_for(url: str) -> None:
@@ -53,7 +69,7 @@ def rtsp_client() -> subprocess.Popen:
 
 
 def mjpeg_client() -> subprocess.Popen:
-    return start("curl", "-sN", "-o", "/dev/null", MJPEG)
+    return start("curl", "-sN", "-u", f"cams:{PASSWORD}", "-o", "/dev/null", MJPEG)
 
 
 def source_connections() -> int:
@@ -91,7 +107,9 @@ def flowing(report: dict, fmt: str, clients: int) -> bool:
 def main() -> int:
     wait_for(HEALTH)
     wait_for(SOURCE)
-    clients = [rtsp_client(), rtsp_client(), start("ffmpeg", "-loglevel", "error", "-i", HLS, "-f", "null", "-")]
+    for url in (HEALTH, MJPEG, HLS):
+        expect(status_without_account(url) == 401, f"{url.split('/', 3)[3]} asks for the account")
+    clients = [rtsp_client(), rtsp_client(), start("ffmpeg", "-loglevel", "error", "-i", HLS_CLIENT, "-f", "null", "-")]
     mjpeg = mjpeg_client()
     time.sleep(8)
 

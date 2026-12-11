@@ -31,7 +31,7 @@ import yaml
 GO2RTC_IMAGE = "moonie-cams-go2rtc:1.9.15-p7"
 GO2RTC_DIR = Path(__file__).resolve().parent / "go2rtc"
 # The ONVIF proxy of mode proxy, built by proxy/Dockerfile. Bump the tag whenever proxy/ changes.
-PROXY_IMAGE = "moonie-cams-onvif-proxy:8"
+PROXY_IMAGE = "moonie-cams-onvif-proxy:9"
 PROXY_DIR = Path(__file__).resolve().parent / "proxy"
 # The state sentinel next to every copy, built by sentinel/Dockerfile. Bump the tag whenever sentinel/ changes.
 SENTINEL_IMAGE = "moonie-cams-sentinel:3"
@@ -313,6 +313,8 @@ def check_camera(cam: dict, allow_placeholders: bool) -> None:
         raise ConfigError(f"{where}: output rtmp needs rtmp_target")
     if not isinstance(cam.get("backchannel", False), bool):
         raise ConfigError(f"{where}: backchannel must be true or false")
+    if not isinstance(cam.get("output_auth", True), bool):
+        raise ConfigError(f"{where}: output_auth must be true or false")
 
     size = cam.get("size")
     if size is not None:
@@ -463,6 +465,37 @@ def rtsp_account(cam: dict) -> tuple[str, str]:
     return cam.get("output_user", "cams"), "${" + output_password_key(cam["name"]) + "}"
 
 
+def output_auth(cam: dict) -> bool:
+    """True (the default) when ONVIF and the HTTP outputs ask for the copy's account."""
+    return cam.get("output_auth", True) is not False
+
+
+def output_auth_warning(cam: dict) -> str | None:
+    """The line render prints for a camera that opts out of output authentication."""
+    if output_auth(cam):
+        return None
+    return (
+        f"warning: camera {cam['name']}: output_auth is false: its ONVIF, MJPEG, HLS, WebRTC and snapshot"
+        " outputs answer anyone on the LAN without a password (RTSP keeps its account)"
+    )
+
+
+def proxy_account_env(cam: dict) -> tuple[dict, list[str]]:
+    """The proxy's ONVIF_* account settings and the secret keys it mounts.
+
+    The proxy checks each call's credentials against the camera account itself before relaying
+    it, so a lenient camera never answers a client without them. A ${KEY} password is read from
+    its secret file; a literal one (discouraged) is passed in the environment, $ written $$.
+    """
+    if not output_auth(cam):
+        return {"OUTPUT_AUTH": "off"}, []
+    username, password = rtsp_account(cam)
+    ref = SECRET_RE.fullmatch(password)
+    if ref:
+        return {"ONVIF_USER": username, "ONVIF_PASSWORD_FILE": f"/run/secrets/{ref.group(1)}"}, [ref.group(1)]
+    return {"ONVIF_USER": username, "ONVIF_PASSWORD": password.replace("$", "$$")}, []
+
+
 def go2rtc_config(cam: dict) -> dict:
     """The go2rtc config for one camera. Secrets stay as ${KEY}, go2rtc reads them from files."""
     name, kind, outputs = cam["name"], cam["input"], cam["outputs"]
@@ -504,9 +537,15 @@ def go2rtc_config(cam: dict) -> dict:
     paths = sorted(paths)
     # Health alone stays on loopback, for the container's own healthcheck.
     listen = f":{http_port}" if public else f"127.0.0.1:{http_port}" if paths else ""
+    api: dict = {"listen": listen, "allow_paths": paths}
+    if public and output_auth(cam):
+        # The copy's account guards every HTTP output and the ONVIF server (output-auth.patch:
+        # HTTP Basic or Digest, WS-Security for ONVIF). Loopback stays open: the container's own
+        # healthcheck and ffmpeg read go2rtc there.
+        api["username"], api["password"] = rtsp_account(cam)
     config: dict = {
         "streams": streams,
-        "api": {"listen": listen, "allow_paths": paths},
+        "api": api,
         "rtsp": {"listen": ""},
         "webrtc": {"listen": ""},
         "log": {"format": "text"},
@@ -569,7 +608,8 @@ def proxy_service(cam: dict) -> dict:
     streams = {urlsplit(cam["source"]).path: name}
     if cam.get("source_sub"):
         streams[urlsplit(cam["source_sub"]).path] = f"{name}_sub"
-    return {
+    account, keys = proxy_account_env(cam)
+    service = {
         "build": "./proxy",
         "image": PROXY_IMAGE,
         "container_name": f"cams-{name}-onvif",
@@ -589,8 +629,12 @@ def proxy_service(cam: dict) -> dict:
             "HTTP_PORTS": " ".join(str(p) for p in PROXY_HTTP_PORTS),
             # Only when set: the proxy's own default (writes) applies otherwise.
             **({"PROXY_LOG": cam["proxy_log"]} if "proxy_log" in cam else {}),
+            **account,
         },
     }
+    if keys:
+        service["secrets"] = [{"source": key.lower(), "target": key} for key in keys]
+    return service
 
 
 def mirror_service(cam: dict, config: dict) -> dict | None:
@@ -775,6 +819,8 @@ def render(
     if any(cam.get("mode") == "proxy" for cam in cameras):
         shutil.copytree(PROXY_DIR, out_dir / "proxy", dirs_exist_ok=True, ignore=ignore)
     for cam in cameras:
+        if warning := output_auth_warning(cam):
+            print(warning, file=sys.stderr)
         config = go2rtc_config(cam)
         # JSON is valid YAML, and it never reinterprets values.
         text = json.dumps(config, indent=2) + "\n"
