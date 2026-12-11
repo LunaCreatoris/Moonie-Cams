@@ -1,7 +1,9 @@
 """The ONVIF proxy against a fake Tapo: every rewrite, the relay, PTZ arbitration and faults."""
 
 import base64
+import datetime
 import json
+import os
 import socket
 import threading
 import time
@@ -140,6 +142,37 @@ def test_pull_point_address_points_to_the_copy_and_is_relayed_back(client, tapo)
     response = call(client, soap("PullMessages", events), path="/event-0_2020")
     assert response.status_code == 200
     assert tapo.requests[-1]["path"].rstrip("?") == "/event-0_2020"
+
+
+@pytest.mark.parametrize("path", ["/", "/cgi-bin/admin", "/event-0_2020", "/onvifx/service", "/onvif"])
+def test_only_onvif_paths_and_paths_the_camera_named_are_relayed(client, tapo, path):
+    response = call(client, soap("GetProfiles", MEDIA_NS), path=path)
+    assert response.status_code == 404
+    assert tapo.requests == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/onvif/%3Fx", "/onvif/%23x", "/onvif/./service", "/onvif/%2e%2e/admin", "/onvif/%252e%252e/x", "/onvif/a%20b"],
+)
+def test_a_path_a_camera_could_read_otherwise_is_refused(client, tapo, path):
+    response = call(client, soap("GetProfiles", MEDIA_NS), path=path)
+    assert response.status_code == 404
+    assert tapo.requests == []
+
+
+def test_a_query_holding_a_fragment_or_a_space_is_refused(client, tapo):
+    assert call(client, soap("GetDeviceInformation"), path="/onvif/service?a=%23").status_code == 200
+    for raw in (b"a#b", b"a b"):
+        response = client.post(
+            "/onvif/service",
+            data=soap("GetDeviceInformation"),
+            headers={"Content-Type": "application/soap+xml"},
+            base_url=f"http://{COPY_IP}:2020",
+            environ_overrides={"QUERY_STRING": raw.decode()},
+        )
+        assert response.status_code == 404
+    assert len(tapo.requests) == 1
 
 
 def test_network_interfaces_show_the_copy_identity(client):
@@ -381,7 +414,7 @@ def test_a_body_that_is_not_one_clean_soap_envelope_is_never_relayed(client, tap
 
 
 def test_a_request_without_a_body_is_relayed(client, tapo):
-    response = client.get("/", base_url=f"http://{COPY_IP}:2020")
+    response = client.get("/onvif/device_service", base_url=f"http://{COPY_IP}:2020")
     assert response.status_code == 404
     assert response.data == b"not found"
     assert len(tapo.requests) == 1
@@ -734,10 +767,14 @@ def test_content_length_is_the_relayed_body(client, tapo):
     assert sent["headers"]["Content-Length"] == str(len(sent["body"]))
 
 
-def signed(op: str, password: str, ns: str = DEVICE) -> bytes:
-    """A request with a real WS-Security UsernameToken digest, as zeep builds it."""
-    nonce, created = b"0123456789abcdef", "2026-01-01T00:00:00Z"
-    body = soap(op, ns).decode()
+def signed(op: str, password: str, ns: str = DEVICE, created: str | None = None, nonce: bytes | None = None) -> bytes:
+    """A request with a real WS-Security UsernameToken digest, as zeep builds it.
+
+    Created defaults to now and the nonce to a fresh random one: the proxy refuses a stale or replayed token.
+    """
+    nonce = os.urandom(16) if nonce is None else nonce
+    created = created or datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    body = soap(op, ns).decode().replace("2026-01-01T00:00:00Z", created)
     body = body.replace("c2VjcmV0ZGlnZXN0", password_digest(nonce, created, password))
     body = body.replace("bm9uY2U=", base64.b64encode(nonce).decode())
     return body.encode()

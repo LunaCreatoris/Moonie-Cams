@@ -475,22 +475,32 @@ most 600. `proxy_log` is one of `all`, `writes` or `off` (see "Proxy log"); left
 sets nothing and the proxy's default, `writes`, applies.
 
 - **One account.** Clients give the copy the Tapo's camera account, for ONVIF, RTSP and go2rtc's
-  HTTP outputs alike: the proxy passes the WS-Security header (in the SOAP Header) and any HTTP
-  digest headers through, and go2rtc's RTSP server and API take the account of the `source` URL.
+  HTTP outputs alike: the proxy passes the WS-Security header (in the SOAP Header) through, answers
+  HTTP Digest itself (see below), and go2rtc's RTSP server and API take the account of the `source` URL.
   `output_user` and `<NAME>_OUTPUT_PASSWORD` are not used in this mode.
 - **Checked by the proxy first.** The proxy does not trust the camera to refuse a client without
   the account: it checks every call itself (the password comes from the `source` URL's secret
   file, mounted read-only), and only then relays it. It accepts a WS-Security UsernameToken
-  (PasswordDigest or PasswordText; when the request has one, it decides), else HTTP Digest
-  (computed on the camera's own challenge: the proxy checks the response and that its `uri` is
-  the path requested, the camera checks its nonce) or Basic. The PRE_AUTH calls of the ONVIF Core
-  Specification (GetSystemDateAndTime, GetCapabilities, GetServices, GetServiceCapabilities,
-  GetHostname, GetWsdlUrl, GetEndpointReference) stay open, when the Body holds that one call and
-  every action header names one too. Any other call without the account never reaches the camera:
-  it gets HTTP 401 and a `ter:NotAuthorized` fault, with the camera's own HTTP challenge when it
-  has one (the proxy asks the camera for it with a fixed GetDeviceInformation, never the client's
-  call). Wrong credentials, or two tokens in one request, get the same 401. It runs before the PTZ
+  (PasswordDigest or PasswordText; when the request has one, it decides), else HTTP Digest or
+  Basic. A PasswordDigest token is accepted within 5 minutes of its `Created` time, on the proxy's
+  clock or on the camera's (as the last GetSystemDateAndTime answer gave it: clients take their
+  time from there), and only once. HTTP Digest is answered with the proxy's own challenge: the
+  camera's realm, but a nonce the proxy issues (its time and an HMAC under a key drawn at start,
+  bound to the realm, valid 10 minutes, then `stale=true`); the proxy checks the response, that its
+  `uri` is the path requested, and that no (nonce, nc, cnonce) comes twice, then signs in to the
+  camera itself with the same account. The PRE_AUTH calls of the ONVIF Core Specification
+  (GetSystemDateAndTime, GetCapabilities, GetServices, GetServiceCapabilities, GetHostname,
+  GetWsdlUrl, GetEndpointReference) stay open, when the Body holds that one call with only its own
+  parameters, the Header only WS-Security and WS-Addressing, and every action header names a
+  PRE_AUTH call too; anything else nested in it needs the account. Any other call without the
+  account never reaches the camera: it gets HTTP 401 and a `ter:NotAuthorized` fault, with the
+  proxy's Digest challenge when the camera asks for HTTP Digest (the proxy asks the camera with a
+  fixed GetDeviceInformation on `/onvif/device_service`, never the client's call). Wrong
+  credentials, or two tokens in one request, get the same 401. It runs before the PTZ
   arbitration, so a call without the account takes no hold.
+- **Which paths.** Only `/onvif/...` paths, and the paths the camera named itself in an answer
+  (a PullPoint subscription's address, `/event-0_2020` on a Tapo), are relayed; anything else, or a
+  path holding `%`, `?`, `#`, a space or a `.`/`..` segment, gets 404 and never reaches the camera.
 - **What reaches the Tapo.** Not the client's bytes, but the request tree the proxy checked,
   serialized again in UTF-8 with no XML declaration, as clients send it (with its Content-Length and
   `charset=utf-8`): comments are dropped and

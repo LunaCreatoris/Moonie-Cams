@@ -135,6 +135,21 @@ def wsse_valid(body: bytes, users: dict[str, str]) -> bool:
     return digest == password_digest(base64.b64decode(nonce), created, users[username])
 
 
+def digest_valid(request: Request, account: tuple[str, str]) -> bool:
+    """True when the request carries an RFC 7616 MD5 digest of the account on this camera's challenge."""
+    auth = request.authorization
+    if auth is None or auth.type != "digest" or auth.nonce != "abc" or auth.realm != "tapo":
+        return False
+    user, password = account
+
+    def md5(text: str) -> str:
+        return hashlib.md5(text.encode()).hexdigest()
+
+    ha1, ha2 = md5(f"{user}:tapo:{password}"), md5(f"{request.method}:{auth.uri}")
+    want = md5(f"{ha1}:abc:{auth.nc}:{auth.cnonce}:auth:{ha2}")
+    return auth.username == user and auth.qop == "auth" and auth.response == want
+
+
 def stream_uri(body: bytes) -> str:
     # profile_1 is the main stream, profile_2 the small one, as on a Tapo.
     path = "stream2" if b"profile_2" in body else "stream1"
@@ -148,6 +163,8 @@ class FakeTapo:
     def __init__(self):
         self.requests: list[dict] = []
         self.challenge = False  # answer 401 with an HTTP digest challenge
+        # With challenge set: the account whose HTTP digest (on the nonce "abc") gets an answer
+        self.http_account: tuple[str, str] | None = None
         self.cookie = False  # set a cookie on every answer, as a session-keeping camera would
         # Accounts whose WS-Security digest every request must carry (None: no check)
         self.wsse: dict[str, str] | None = None
@@ -175,7 +192,7 @@ class FakeTapo:
         xml = "application/soap+xml; charset=utf-8"
         if self.wsse is not None and not wsse_valid(body, self.wsse):
             return Response("not authorized", 400, content_type="text/plain")
-        if self.challenge:
+        if self.challenge and not (self.http_account and digest_valid(request, self.http_account)):
             return Response(
                 "", 401, headers={"WWW-Authenticate": 'Digest realm="tapo", nonce="abc", qop="auth"'}, content_type=xml
             )

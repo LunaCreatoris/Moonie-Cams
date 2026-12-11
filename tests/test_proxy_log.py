@@ -213,7 +213,7 @@ def at_level(tapo, capsys, level: str) -> list[str]:
     client = make_app(tapo.url, clock, level)
     call(client, soap("GetProfiles", MEDIA_NS))  # a read
     call(client, soap("GetSystemDateAndTime"))  # a read
-    call(client, soap("PullMessages", EVENTS_NS), path="/event-0_2020")  # a long poll
+    call(client, soap("PullMessages", EVENTS_NS))  # a long poll
     call(client, soap("CreatePullPointSubscription", EVENTS_NS))  # an event call
     call(client, soap("GetStatus", PTZ_NS))  # a PTZ read
     move(client, PROTECT)  # PTZ claim
