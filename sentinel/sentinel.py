@@ -23,7 +23,9 @@ SIGTERM removes the table before exiting. A hard kill leaves the table in the co
 copy stays closed until the sentinel starts again (it re-probes and applies) or go2rtc restarts.
 
 With CAMS_WEBHOOK_URL set, each state change is also posted to that endpoint (webhook.py, next to
-this file), from a worker thread: a slow or failing endpoint never delays the probes or nft.
+this file) by a child process forked at start, which drops to nobody with no capability before it
+touches the network: this process only writes to a pipe, so a slow, failing or dead sender never
+delays the probes or nft, and a webhook that cannot start leaves the sentinel running without it.
 
 Environment: MIRROR_HOST, MIRROR_PORT (the source, never its account), WATCH_PORT, and optionally
 CAMERA and the webhook's (webhook.py).
@@ -131,6 +133,7 @@ def loop(
     log=log,
     exit=sys.exit,
     record=lambda online: None,
+    tick=lambda: None,
 ):
     state, applied, missed = Debounce(), set(), 0
     while True:
@@ -147,6 +150,10 @@ def loop(
                 except Exception as error:
                     # The webhook never stops the probes or the nft rules
                     log(f"webhook: cannot queue the change: {type(error).__name__}")
+        try:
+            tick()
+        except Exception as error:
+            log(f"webhook: cannot check the sender: {type(error).__name__}")
         missed = 0 if reachable(watch) else missed + 1
         if missed >= WATCH_FAILURES:
             log(f"go2rtc unreachable on 127.0.0.1:{watch}; exiting to rejoin its network")
@@ -161,17 +168,33 @@ def main() -> int:
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
-    # Each change, posted when the webhook is on; nothing at all otherwise
-    record = webhook.notifier(os.environ, os.environ.get("CAMERA", host), source_label(host, port)) or (
-        lambda online: None
-    )
+    # Each change, posted by the sender when the webhook is on; nothing at all otherwise. Whatever goes wrong
+    # while starting it leaves the webhook off, never the sentinel down.
+    sender = None
     try:
-        loop(host, port, watch, record=record)
+        sender = webhook.notifier(os.environ, os.environ.get("CAMERA", host), source_label(host, port))
+        if sender is not None:
+            sender.start()
+    except Exception as error:
+        log(f"webhook off: cannot start it ({type(error).__name__})")
+        sender = None
+    try:
+        if sender is None:
+            loop(host, port, watch, record=lambda online: None, tick=lambda: None)
+        else:
+            loop(host, port, watch, record=sender, tick=sender.check)
     except SystemExit as done:
         return done.code
     finally:
-        # Never leave the copy closed behind a stopped sentinel
-        apply(True, set())
+        # Never leave the copy closed behind a stopped sentinel; the sender is stopped only after that
+        try:
+            apply(True, set())
+        finally:
+            if sender is not None:
+                try:
+                    sender.stop()
+                except Exception as error:
+                    log(f"webhook: cannot stop the sender: {type(error).__name__}")
     return 0
 
 

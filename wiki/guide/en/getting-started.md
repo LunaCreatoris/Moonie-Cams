@@ -33,7 +33,7 @@ only what its role needs:
 |----------------------|---------------|------------------------------------------------------------------|------------------------------------------|
 | `cams-NAME`          | `go2rtc`      | the camera's copy                                                | Docker's defaults                        |
 | `cams-NAME-onvif`    | `onvif-proxy` | the ONVIF proxy of [proxy mode](proxy-mode.md)                   | `NET_BIND_SERVICE` only, read-only root  |
-| `cams-NAME-mirror`   | `sentinel`    | the [state mirror](state-mirror.md), and the webhook alert       | `NET_ADMIN` only, read-only root         |
+| `cams-NAME-mirror`   | `sentinel`    | the [state mirror](state-mirror.md), and the webhook alert       | `NET_ADMIN` only (plus `SETUID` and `SETGID` with a webhook, to start the sender as nobody), read-only root |
 | (one-off)            | `render`      | the [render](#render)                                            | none, no network                         |
 
 ## Get the repository {#get-the-repository}

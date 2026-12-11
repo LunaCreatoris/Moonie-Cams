@@ -155,6 +155,8 @@ SENTINEL_HARDENING = {
     "cap_add": ["NET_ADMIN"],
     "security_opt": ["no-new-privileges:true"],
 }
+# Added to a sentinel that posts to a webhook: what its sender needs to become nobody
+WEBHOOK_SENDER_CAPS = ["SETGID", "SETUID"]
 # Port the sentinel probes when the source URL gives none, by scheme (go2rtc's source kinds).
 DEFAULT_PORTS = {
     "rtsp": 554,
@@ -676,9 +678,13 @@ def mirror_service(cam: dict, config: dict, hook: dict | None) -> dict | None:
             {
                 "CAMS_WEBHOOK_URL": "${CAMS_WEBHOOK_URL:-}",
                 "CAMS_WEBHOOK_ON_START": "${CAMS_WEBHOOK_ON_START:-false}",
+                "CAMS_WEBHOOK_INSECURE": "${CAMS_WEBHOOK_INSECURE:-false}",
                 "WEBHOOK_HOST": hook["project"],
             }
         )
+        # Only to fork its sender, which drops to nobody with no capability before it touches the network
+        # (sentinel/webhook.py); without them the sender refuses to run and the webhook stays off
+        service["cap_add"] = [*SENTINEL_HARDENING["cap_add"], *WEBHOOK_SENDER_CAPS]
         if hook["token"]:
             service["secrets"] = [{"source": WEBHOOK_TOKEN_KEY.lower(), "target": WEBHOOK_TOKEN_KEY}]
     return service
@@ -730,16 +736,39 @@ def read_env(path: Path) -> dict:
     return env
 
 
-def check_webhook(env: dict) -> bool:
-    """True when the sentinels post to a webhook (CAMS_WEBHOOK_URL set). The URL is never echoed: its
-    path is the webhook's secret."""
+def check_webhook(env: dict) -> str | None:
+    """The scheme of CAMS_WEBHOOK_URL (http or https) when the sentinels post to a webhook, else None.
+    The URL is never echoed: its path is the webhook's secret."""
     url = env.get("CAMS_WEBHOOK_URL", "").strip()
     if not url:
-        return False
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    try:
+        parts = urlsplit(url)
+        # Both raise on a bad bracketed host or a port out of range
+        hostname, _ = parts.hostname, parts.port
+    except ValueError:
+        raise ConfigError(".env: CAMS_WEBHOOK_URL is not a valid URL") from None
+    if parts.scheme not in ("http", "https") or not hostname:
         raise ConfigError(".env: CAMS_WEBHOOK_URL must be an http:// or https:// URL")
-    return True
+    return parts.scheme
+
+
+def check_webhook_transport(env: dict, scheme: str | None, token: bool) -> None:
+    """An http:// webhook crosses the camera network in clear: refused with a token unless
+    CAMS_WEBHOOK_INSECURE=true (the sentinel refuses it too), and warned about either way."""
+    if scheme != "http":
+        return
+    if token and env.get("CAMS_WEBHOOK_INSECURE", "").strip().lower() != "true":
+        raise ConfigError(
+            f".env: CAMS_WEBHOOK_URL is http:// and secrets/{WEBHOOK_TOKEN_KEY} exists: the token would cross the"
+            " camera network in clear. Use https://, or set CAMS_WEBHOOK_INSECURE=true to accept that"
+        )
+    what = "the token, the URL's path and each change" if token else "the URL's path and each change"
+    print(
+        f"warning: .env: CAMS_WEBHOOK_URL is http://: {what} cross the camera network in clear; anyone on it can"
+        " read them and forge changes. Prefer https://",
+        file=sys.stderr,
+    )
 
 
 def project_name(env: dict) -> str:
@@ -786,7 +815,7 @@ def render(
     host_dir: str | None = None,
 ) -> list[Path]:
     host = check_host_dir(host_dir) if host_dir is not None else None
-    posts = check_webhook(env or {})
+    scheme = check_webhook(env or {})
     project = project_name(env or {})
     if (env or {}).get("CAMS_WEBHOOK_NETWORK", "").strip():
         print(
@@ -812,15 +841,17 @@ def render(
     # their absolute path on the Docker host
     files = host.as_posix() if host else "."
     secret_files = (host.parent / "secrets") if host else PurePosixPath(secrets_dir.as_posix())
+    # With a webhook, every sentinel posts its own changes; the token is optional: its secret exists only when its
+    # file does (found through the output folder, so that folder is made first). Checked before anything is written.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hook = {"project": project, "token": (out_dir / secrets_dir / WEBHOOK_TOKEN_KEY).is_file()} if scheme else None
+    if hook:
+        check_webhook_transport(env or {}, scheme, hook["token"])
     compose: dict = {"name": project, "services": {}, "secrets": {}}
     written = []
-    out_dir.mkdir(parents=True, exist_ok=True)
     # The compose file builds the image from this copy of its sources, so the rendered folder stands alone.
     # Copied over in place: never delete a folder to recreate it.
     copy_image_sources(out_dir / IMAGE_DIR)
-    # With a webhook, every sentinel posts its own changes; the token is optional: its secret exists only when its
-    # file does
-    hook = {"project": project, "token": (out_dir / secrets_dir / WEBHOOK_TOKEN_KEY).is_file()} if posts else None
     for cam in cameras:
         if warning := output_auth_warning(cam):
             print(warning, file=sys.stderr)

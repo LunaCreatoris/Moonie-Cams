@@ -159,7 +159,8 @@ ROLES_OF_THE_EXAMPLE = {
 def as_2_1_0(compose: dict, posts: bool) -> dict:
     """2.0.0's stack with 2.1.0's only other changes: the webhook service, the state volume and the webhook network
     are gone, the sentinels write no state file, and with a URL each sentinel carries the webhook's settings and
-    token itself."""
+    token itself, plus the opt-in for a token over http:// and the SETUID and SETGID its sender drops to nobody
+    with."""
     hook = compose["services"].get("cams-webhook")
     services = {name: dict(service) for name, service in compose["services"].items() if name != "cams-webhook"}
     for name, service in services.items():
@@ -169,6 +170,8 @@ def as_2_1_0(compose: dict, posts: bool) -> dict:
             if posts:
                 moved = ("CAMS_WEBHOOK_URL", "CAMS_WEBHOOK_ON_START", "WEBHOOK_HOST")
                 service["environment"].update({key: hook["environment"][key] for key in moved})
+                service["environment"]["CAMS_WEBHOOK_INSECURE"] = "${CAMS_WEBHOOK_INSECURE:-false}"
+                service["cap_add"] = [*service["cap_add"], "SETGID", "SETUID"]
                 if "secrets" in hook:
                     service["secrets"] = hook["secrets"]
     out = {key: value for key, value in compose.items() if key != "volumes"}
