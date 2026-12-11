@@ -1,3 +1,12 @@
+# Only what the image is built from (app.py IMAGE_SOURCES, a test checks it), plus the test stage's requirements
 *
+!Dockerfile
+!moonie-cams.sh
+!app.py
 !requirements.txt
+!requirements-dev.txt
+!go2rtc
 !proxy/requirements.txt
+!proxy/onvif_proxy.py
+!sentinel/sentinel.py
+!sentinel/webhook.py

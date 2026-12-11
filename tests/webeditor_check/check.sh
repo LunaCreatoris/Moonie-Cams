@@ -7,14 +7,15 @@
 # compose text only, none of the rendered files.
 # 1. The rendered folder lives on the Docker host: a volume, rendered in place with --host-dir set
 #    to its path there (the volume's mountpoint), the secret next to it, as the guide describes.
-# 2. The images are built there, from the rendered folder, as a host's `docker compose build` does.
+#    The image renders it, with its own render role.
+# 2. The image is built there, from the rendered folder, as a host's `docker compose build` does.
 # 3. The compose text alone is deployed from an empty folder: compose resolves no file itself.
 # 4. The copy loaded its config (its stream is listed by /api/health) and its secret.
 set -eu
 
 project=moonie-cams-webeditor-check
 volume=$project
-tools=${TOOLS:?TOOLS names the tool image}
+image=${IMAGE:?IMAGE names the Moonie-Cams image}
 cli=${CLI_IMAGE:?CLI_IMAGE names this Docker CLI image}
 secret=webcheck-secret
 
@@ -26,14 +27,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. The recipe copied the app into the volume (src/): rendered into generated/, the secret in secrets/
-docker run --rm -v "$volume:$dir" -w "$dir/src" "$tools" sh -c "python app.py render tests/webeditor_check/cameras.check.yaml $dir/generated --host-dir=$dir/generated >/dev/null && mkdir -p $dir/secrets && printf %s $secret > $dir/secrets/WEBCHECK_OUTPUT_PASSWORD"
+# 1. The recipe copied cameras.check.yaml into the volume (src/): rendered into generated/, the secret in secrets/
+docker run --rm -v "$volume:$dir" -w "$dir/src" "$image" render cameras.check.yaml "$dir/generated" "--host-dir=$dir/generated" >/dev/null
+docker run --rm -v "$volume:$dir" --entrypoint sh "$image" -c "mkdir -p $dir/secrets && printf %s $secret > $dir/secrets/WEBCHECK_OUTPUT_PASSWORD"
 
 # 2. Built on the host, from the rendered folder
 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$volume:$dir" -w "$dir/generated" "$cli" docker compose -p "$project" build --quiet
 
 # 3. Only the compose text reaches the client
-docker run --rm -v "$volume:$dir:ro" "$tools" cat "$dir/generated/compose.yml" > "$empty/compose.yml"
+docker run --rm -v "$volume:$dir:ro" --entrypoint cat "$image" "$dir/generated/compose.yml" > "$empty/compose.yml"
 cd "$empty"
 TZ=Etc/UTC docker compose -p "$project" -f compose.yml up -d
 

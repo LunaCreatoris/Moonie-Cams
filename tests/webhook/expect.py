@@ -1,6 +1,5 @@
-"""Run by `just webhook-check`: waits for what the sentinel wrote, or for what the endpoint got.
+"""Run by `just webhook-check`: waits for what the endpoint got from the sentinel.
 
-expect.py file online|offline [SECONDS]   the state file says so
 expect.py quiet [SECONDS]                 the endpoint gets nothing for SECONDS
 expect.py online|offline [SECONDS]        the endpoint's last POST says so, in full
 """
@@ -17,14 +16,6 @@ TOKEN = "webhook-check-token"
 def received() -> list:
     with urllib.request.urlopen(RECEIVER, timeout=2) as answer:
         return json.load(answer)
-
-
-def state_file() -> str | None:
-    try:
-        with open("/state/cam.json", encoding="utf-8") as file:
-            return json.load(file)["state"]
-    except (OSError, ValueError, KeyError):
-        return None
 
 
 def wait(check, what: str, limit: float) -> None:
@@ -52,9 +43,7 @@ def posted(state: str) -> None:
 
 def main() -> None:
     args = sys.argv[1:]
-    if args[0] == "file":
-        wait(lambda: state_file() == args[1], f"the state file says {args[1]}", float(args[2]) if len(args) > 2 else 30)
-    elif args[0] == "quiet":
+    if args[0] == "quiet":
         limit = float(args[1]) if len(args) > 1 else 6
         time.sleep(limit)
         if received():

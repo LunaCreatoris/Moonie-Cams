@@ -4,7 +4,7 @@
 name: moonie-cams-netns
 
 x-python: &python
-  # Same pinned base as proxy/Dockerfile
+  # The stand-ins: a plain Python, pinned by tag and digest
   image: python:3.13.18-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
   environment:
     PYTHONDONTWRITEBYTECODE: "1"
@@ -18,8 +18,9 @@ services:
     command: ["python", "/check/fake_go2rtc.py"]
 
   cam-onvif:
-    build: ../../proxy
-    image: moonie-cams-onvif-proxy:check
+    # The image `just image` builds, in its proxy role, as the rendered compose runs it (app.py proxy_service)
+    image: ${CAMS_IMAGE:?set by just proxy-check}
+    command: [onvif-proxy]
     restart: unless-stopped
     network_mode: service:cam
     depends_on: [cam]

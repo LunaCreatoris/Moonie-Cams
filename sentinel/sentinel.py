@@ -22,23 +22,21 @@ exits, and the restart policy starts it again in the new namespace, where it pro
 SIGTERM removes the table before exiting. A hard kill leaves the table in the copy's namespace: the
 copy stays closed until the sentinel starts again (it re-probes and applies) or go2rtc restarts.
 
-Each state, the first one and every change, is also written to STATE_DIR/<CAMERA>.json for the
-webhook service (webhook/webhook.py): {"camera", "state": "online"|"offline", "since" (UTC ISO),
-"source": "<host>:<port>"}, written whole under a hidden name, then renamed over the old one, so a
-reader never sees half a file. No STATE_DIR, no file. A failed write is logged and never stops the
-sentinel. The file holds no secret.
+With CAMS_WEBHOOK_URL set, each state change is also posted to that endpoint (webhook.py, next to
+this file), from a worker thread: a slow or failing endpoint never delays the probes or nft.
 
 Environment: MIRROR_HOST, MIRROR_PORT (the source, never its account), WATCH_PORT, and optionally
-CAMERA and STATE_DIR.
+CAMERA and the webhook's (webhook.py).
 """
 
-import json
 import os
 import signal
 import socket
 import subprocess
 import sys
 import time
+
+import webhook
 
 INTERVAL = 5
 TIMEOUT = 2
@@ -118,36 +116,8 @@ def log(line: str) -> None:
     print(line, flush=True)
 
 
-def now_utc() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
 def source_label(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-
-
-def write_state(folder, camera: str, online: bool, source: str, now=now_utc) -> None:
-    """Write folder/<camera>.json atomically: in full under a hidden name, then renamed over it."""
-    data = {"camera": camera, "state": "online" if online else "offline", "since": now(), "source": source}
-    tmp = os.path.join(folder, f".{camera}.json.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as file:
-        json.dump(data, file)
-        file.write("\n")
-    os.replace(tmp, os.path.join(folder, f"{camera}.json"))
-
-
-def recorder(folder: str, camera: str, source: str, log=log):
-    """What the loop calls with each new state: writes the state file, or nothing without a folder."""
-
-    def record(online: bool) -> None:
-        if not folder:
-            return
-        try:
-            write_state(folder, camera, online, source)
-        except OSError as error:
-            log(f"cannot write the state file of {camera}: {type(error).__name__}")
-
-    return record
 
 
 def loop(
@@ -172,7 +142,11 @@ def loop(
             applied = addrs
             if change is not None:
                 log(f"source {host}:{port} {'reachable: copy open' if change else 'unreachable: copy closed'}")
-                record(change)
+                try:
+                    record(change)
+                except Exception as error:
+                    # The webhook never stops the probes or the nft rules
+                    log(f"webhook: cannot queue the change: {type(error).__name__}")
         missed = 0 if reachable(watch) else missed + 1
         if missed >= WATCH_FAILURES:
             log(f"go2rtc unreachable on 127.0.0.1:{watch}; exiting to rejoin its network")
@@ -187,7 +161,10 @@ def main() -> int:
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
-    record = recorder(os.environ.get("STATE_DIR", ""), os.environ.get("CAMERA", host), source_label(host, port))
+    # Each change, posted when the webhook is on; nothing at all otherwise
+    record = webhook.notifier(os.environ, os.environ.get("CAMERA", host), source_label(host, port)) or (
+        lambda online: None
+    )
     try:
         loop(host, port, watch, record=record)
     except SystemExit as done:

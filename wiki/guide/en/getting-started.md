@@ -19,10 +19,22 @@ order: 1
   [As a Portainer stack](#portainer).
 - **With just**: the same steps as recipes. See [With just](#render-and-start).
 
-Both read the same files (`.env`, `cameras.yaml`, `secrets/`) and render the same folder, `generated/`. Every image is
-published on GitHub's registry (`ghcr.io/lunacreatoris/moonie-cams-*`), and the rendered compose file names the ones
-of this version: Docker Compose pulls them, and builds one from the repository only when it cannot be pulled (the
-patched go2rtc image then takes a few minutes).
+Both read the same files (`.env`, `cameras.yaml`, `secrets/`) and render the same folder, `generated/`. Everything is in one
+image, published on GitHub's registry (`ghcr.io/lunacreatoris/moonie-cams:2.1.0`), and the rendered compose file names
+the one of this version: Docker Compose pulls it, and builds it from the sources copied to `generated/image/` only when
+it cannot be pulled (the patched go2rtc then takes a few minutes).
+
+## One image, one role per container {#one-image}
+
+Every container runs the same image, with one role, given by its command in the rendered compose file. Each one gets
+only what its role needs:
+
+| Container            | Role          | What it does                                                     | Privileges                               |
+|----------------------|---------------|------------------------------------------------------------------|------------------------------------------|
+| `cams-NAME`          | `go2rtc`      | the camera's copy                                                | Docker's defaults                        |
+| `cams-NAME-onvif`    | `onvif-proxy` | the ONVIF proxy of [proxy mode](proxy-mode.md)                   | `NET_BIND_SERVICE` only, read-only root  |
+| `cams-NAME-mirror`   | `sentinel`    | the [state mirror](state-mirror.md), and the webhook alert       | `NET_ADMIN` only, read-only root         |
+| (one-off)            | `render`      | the [render](#render)                                            | none, no network                         |
 
 ## Get the repository {#get-the-repository}
 
@@ -110,7 +122,7 @@ A password typed on a command line stays in the shell's history: clear it, or us
 docker compose -f tools/compose.yml run --rm render
 ```
 
-This pulls the small tool image the first time, then writes into `generated/` one go2rtc config per camera and the
+This pulls the image the first time, then writes into `generated/` one go2rtc config per camera and the
 compose file. It needs Docker only, no Python, and runs on any system that has Docker. A camera that cannot work is
 refused, by name, before anything starts.
 
@@ -124,8 +136,8 @@ restart.
 docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans
 ```
 
-The first start pulls the published images, then every copy starts; the same command updates them after a new render.
-With `--build`, the images are built from the repository instead.
+The first start pulls the published image, then every copy starts; the same command updates them after a new render.
+With `--build`, the image is built from the sources copied to `generated/image/` instead.
 `--env-file .env` is needed because `.env` sits at the root and the compose file in `generated/`.
 
 - `docker compose --env-file .env -f generated/compose.yml logs -f` follows the logs of every copy; add
@@ -139,7 +151,7 @@ Portainer deploys the rendered stack from its web editor. The files stay on the 
 their path there.
 
 On the Docker host, in `/opt/moonie-cams`, write `.env`, `cameras.yaml` and `secrets/` as above. Then render,
-naming the files by their path on the host, and pull the images there:
+naming the files by their path on the host, and pull the image there:
 
 ```sh
 docker compose -f tools/compose.yml run --rm render cameras.yaml generated --env=.env --host-dir=/opt/moonie-cams/generated
@@ -175,7 +187,7 @@ just render
 just up
 ```
 
-`just render` runs the [render](#render) above. `just up` renders, pulls the images the first time, then starts or
+`just render` runs the [render](#render) above. `just up` renders, pulls the image the first time, then starts or
 updates every copy.
 
 - `just logs` follows the logs of every copy, `just logs cam-entrance` those of one.
@@ -194,8 +206,21 @@ docker compose -f tools/compose.yml run --rm render
 docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans
 ```
 
-or `git pull`, then `just up`. The render names the images of the new version, which Docker Compose pulls before it
+or `git pull`, then `just up`. The render names the image of the new version, which Docker Compose pulls before it
 recreates the copies. As a Portainer stack, see [As a Portainer stack](#portainer).
+
+### Upgrading to 2.1 {#upgrade-2-1}
+
+Version 2.1 publishes one image instead of five, and each sentinel sends the webhook alerts itself. The copies, their
+addresses and `cameras.yaml` do not change.
+
+1. Render again ([Render](#render)).
+2. Remove `CAMS_WEBHOOK_NETWORK` from `.env`: it is no longer used (the render says so). Each sentinel sends the alert
+   from its camera's network, which must therefore reach the webhook's address.
+3. Run `docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans` (or `just up`): the new image
+   is pulled, and `--remove-orphans` removes the old `cams-webhook` container.
+4. Optional: remove the five old images (`moonie-cams-go2rtc`, `-onvif-proxy`, `-sentinel`, `-webhook`, `-tools`),
+   the `<project>_state` volume and the old `go2rtc/`, `proxy/`, `sentinel/` and `webhook/` folders of `generated/`.
 
 ### Upgrading to 2.0 {#upgrade-2-0}
 

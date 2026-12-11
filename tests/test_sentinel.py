@@ -1,8 +1,5 @@
 """The state sentinel: debounce, probe, nft ruleset, netns watch and a clean stop."""
 
-import json
-import os
-import re
 import signal
 import socket
 import subprocess
@@ -228,44 +225,7 @@ def test_stop_opens_the_copy(monkeypatch):
     assert calls == [True]
 
 
-# State file: the sentinel writes its state to /state for the webhook service (webhook/webhook.py).
-
-
-def test_write_state_writes_one_json_file_per_camera(tmp_path):
-    sentinel.write_state(tmp_path, "c100", False, "192.0.2.2:554", now=lambda: "2026-11-23T10:00:00Z")
-    path = tmp_path / "c100.json"
-    assert json.loads(path.read_text(encoding="utf-8")) == {
-        "camera": "c100",
-        "state": "offline",
-        "since": "2026-11-23T10:00:00Z",
-        "source": "192.0.2.2:554",
-    }
-    sentinel.write_state(tmp_path, "c100", True, "192.0.2.2:554", now=lambda: "2026-11-23T10:01:00Z")
-    assert json.loads(path.read_text(encoding="utf-8"))["state"] == "online"
-    # Only the state file is left: the temporary one was renamed over it
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["c100.json"]
-
-
-def test_write_state_is_atomic(tmp_path, monkeypatch):
-    # The file is written in full under a hidden name, then renamed over the real one: a reader
-    # never sees half a file
-    sentinel.write_state(tmp_path, "cam", True, "192.0.2.2:554")
-    renames = []
-    real = sentinel.os.replace
-
-    def replace(src, dst):
-        renames.append((os.path.basename(src), os.path.basename(dst), json.loads(open(src, encoding="utf-8").read())))
-        assert json.loads((tmp_path / "cam.json").read_text(encoding="utf-8"))["state"] == "online"
-        real(src, dst)
-
-    monkeypatch.setattr(sentinel.os, "replace", replace)
-    sentinel.write_state(tmp_path, "cam", False, "192.0.2.2:554")
-    assert renames[0][:2] == (".cam.json.tmp", "cam.json")
-    assert renames[0][2]["state"] == "offline"
-
-
-def test_write_state_since_is_utc_iso():
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", sentinel.now_utc())
+# Webhook: with CAMS_WEBHOOK_URL set, the sentinel posts each change itself (sentinel/webhook.py).
 
 
 @pytest.mark.parametrize(
@@ -276,57 +236,87 @@ def test_source_label(host, port, source):
     assert sentinel.source_label(host, port) == source
 
 
-def test_loop_records_the_first_state_and_each_transition():
-    up, down = (True, {"192.0.2.2"}), (False, {"192.0.2.2"})
-    recorded = []
+def run_records(probes, record):
     with pytest.raises(Stop):
-        probes = [up, down, down, down, up, up]
+        probes = list(probes)
 
         def probe(host, port):
             if not probes:
                 raise Stop
             return probes.pop(0)
 
+        applied = []
         sentinel.loop(
             "192.0.2.2",
             554,
             554,
             probe=probe,
             reachable=lambda port: True,
-            apply=lambda online, addrs: None,
+            apply=lambda online, addrs: applied.append(online),
             sleep=lambda seconds: None,
             log=lambda line: None,
-            record=recorded.append,
+            record=record,
         )
+    return applied
+
+
+def test_loop_records_the_first_state_and_each_transition():
+    up, down = (True, {"192.0.2.2"}), (False, {"192.0.2.2"})
+    recorded = []
+    run_records([up, down, down, down, up, up], recorded.append)
     assert recorded == [True, False, True]
 
 
-def test_main_records_to_the_state_dir(tmp_path, monkeypatch):
+def test_a_failing_record_never_stops_the_probes_or_nft():
+    up, down = (True, {"192.0.2.2"}), (False, {"192.0.2.2"})
+
+    def record(online):
+        raise RuntimeError("boom")
+
+    applied = run_records([up, down, down, down, up, up], record)
+    assert applied == [True, False, True]
+
+
+def main_with(monkeypatch, env, record_calls):
     monkeypatch.setattr(sentinel, "apply", lambda online, addrs: None)
+    monkeypatch.setattr(sentinel.signal, "signal", lambda *a: None)
+    seen = {}
 
     def loop(host, port, watch, record):
-        record(False)
+        seen["record"] = record
+        for online in record_calls:
+            record(online)
         raise SystemExit(0)
 
     monkeypatch.setattr(sentinel, "loop", loop)
-    monkeypatch.setattr(sentinel.signal, "signal", lambda *a: None)
+    for key in ("CAMS_WEBHOOK_URL", "CAMS_WEBHOOK_ON_START", "WEBHOOK_HOST", "CAMERA", "TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("MIRROR_HOST", "192.0.2.2")
     monkeypatch.setenv("MIRROR_PORT", "554")
     monkeypatch.setenv("WATCH_PORT", "554")
-    monkeypatch.setenv("CAMERA", "c100")
-    monkeypatch.setenv("STATE_DIR", str(tmp_path))
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     assert sentinel.main() == 0
-    state = json.loads((tmp_path / "c100.json").read_text(encoding="utf-8"))
-    assert state["state"] == "offline" and state["source"] == "192.0.2.2:554"
+    return seen["record"]
 
 
-def test_a_failed_state_write_never_stops_the_sentinel(tmp_path, monkeypatch):
-    logs = []
-    record = sentinel.recorder(str(tmp_path / "missing"), "c100", "192.0.2.2:554", log=logs.append)
-    record(True)
-    assert len(logs) == 1 and logs[0].startswith("cannot write the state file")
+def test_without_a_url_the_sentinel_builds_no_notifier(monkeypatch):
+    built = []
+    monkeypatch.setattr(sentinel.webhook.Notifier, "__init__", lambda *a, **k: built.append(a))
+    record = main_with(monkeypatch, {}, [True, False])
+    assert built == [] and not isinstance(record, sentinel.webhook.Notifier)
 
 
-def test_no_state_dir_records_nothing():
-    record = sentinel.recorder("", "c100", "192.0.2.2:554", log=lambda line: pytest.fail(line))
-    record(True)
+def test_with_a_url_the_sentinel_hands_each_change_to_its_notifier(monkeypatch, tmp_path):
+    record = main_with(
+        monkeypatch,
+        {
+            "CAMS_WEBHOOK_URL": "http://192.0.2.50:8080/hook",
+            "CAMERA": "c100",
+            "WEBHOOK_HOST": "moonie-cams",
+            "TOKEN_FILE": str(tmp_path / "none"),
+        },
+        [],
+    )
+    assert isinstance(record, sentinel.webhook.Notifier)
+    assert (record.camera, record.source) == ("c100", "192.0.2.2:554")

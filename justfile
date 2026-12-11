@@ -3,9 +3,12 @@
 
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-tools := "moonie-cams-tools"
-# Keep in step with GO2RTC_IMAGE in app.py (a test checks it)
-go2rtc_image := "ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p7"
+# The test stage of the Dockerfile (lint, test, render the example), a local tag never published
+tools := "moonie-cams-test"
+# The image every rendered service runs, built locally under its published name. Keep in step with IMAGE in app.py
+# (a test checks it). The checks' compose files read it as CAMS_IMAGE.
+image := "ghcr.io/lunacreatoris/moonie-cams:2.1.0"
+export CAMS_IMAGE := image
 # The linter of the GitHub Actions workflows, pinned by tag and digest; its image ships ShellCheck too
 actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
 run := "docker run --rm -v " + quote(justfile_directory()) + ":/work -w /work " + tools
@@ -18,9 +21,9 @@ webhook := "docker compose -f " + quote(justfile_directory() / "tests" / "webhoo
 default:
     @just --list
 
-# Build the small Python tool image (render, lint, test)
+# Build the test stage of the image (the image's Python and packages, plus the lint and test tools)
 tools:
-    docker build -q -t {{tools}} .
+    docker build -q --target test -t {{tools}} .
 
 # Lint and run every test
 test: tools
@@ -40,12 +43,12 @@ lint-workflows:
 # The merge gate, the same on a workstation and on GitHub Actions: the workflows, lint, every test, then render and validate the example
 ci: lint-workflows check
 
-# Print, as JSON, every image a release publishes (app.py's PUBLISHED_IMAGES): what the release workflow builds
+# Print, as JSON, the image a release publishes (app.py's PUBLISHED_IMAGES): what the release workflow builds
 images: tools
     @{{run}} python -c 'import json, app; print(json.dumps(app.published_images()))'
 
 # Render cameras.yaml into generated/ (one go2rtc config per camera, plus compose.yml), as tools/compose.yml does without just
-render: tools
+render:
     docker compose -f {{quote(justfile_directory() / "tools" / "compose.yml")}} run --rm render
 
 # Render, then start (or update) every camera copy
@@ -64,25 +67,29 @@ logs *service:
 privacy-check: tools
     docker run --rm -v {{quote(justfile_directory())}}:/work -v {{quote(join(invocation_directory(), env_var("PRIVATE_WORDS_FILE")))}}:/run/private-words:ro -e PRIVATE_WORDS_FILE=/run/private-words -w /work {{tools}} pytest -rs tests/test_no_deployment_details.py
 
-# Build the patched go2rtc image from source (optionally for one platform: just go2rtc linux/amd64)
-go2rtc platform="":
-    docker build {{ if platform == "" { "" } else { "--platform " + platform } }} -t {{go2rtc_image}} go2rtc
+# Build the image from source, go2rtc patched and tested included (optionally for one platform: just image linux/amd64)
+image platform="":
+    docker build {{ if platform == "" { "" } else { "--platform " + platform } }} -t {{image}} .
 
-# Build the patched go2rtc, check its secret handling, ONVIF profile (env, then live), identity, and that the API cannot hijack a stream
-onvif-check platform="": (go2rtc platform)
-    docker run --rm {{ if platform == "" { "" } else { "--platform " + platform } }} -e ONVIF_WIDTH=1280 -e ONVIF_HEIGHT=720 -e ONVIF_FPS=10 -e ONVIF_BITRATE=600 -e ONVIF_NAME=cams-check -e ONVIF_MANUFACTURER=Moonie-Cams -e ONVIF_MODEL=Cams -e "ONVIF_LOCATION=Hall 2" -v {{quote(justfile_directory() / "tests" / "onvif")}}:/check:ro --entrypoint sh {{go2rtc_image}} /check/check.sh
+# Check that each role starts only what it should: unknown roles and arguments refused, webhook never as root, nft only with NET_ADMIN
+roles-check: image
+    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v {{quote(justfile_directory() / "tests" / "roles_check")}}:/check:ro -e IMAGE={{image}} {{docker_cli}} sh /check/check.sh
+
+# Build the image, check go2rtc's secret handling, ONVIF profile (env, then live), identity, and that the API cannot hijack a stream
+onvif-check platform="": (image platform)
+    docker run --rm {{ if platform == "" { "" } else { "--platform " + platform } }} -e ONVIF_WIDTH=1280 -e ONVIF_HEIGHT=720 -e ONVIF_FPS=10 -e ONVIF_BITRATE=600 -e ONVIF_NAME=cams-check -e ONVIF_MANUFACTURER=Moonie-Cams -e ONVIF_MODEL=Cams -e "ONVIF_LOCATION=Hall 2" -v {{quote(justfile_directory() / "tests" / "onvif")}}:/check:ro --entrypoint sh {{image}} /check/check.sh
 
 # Check that the ONVIF proxy rejoins go2rtc's network namespace after go2rtc crashes and restarts
-proxy-check:
+proxy-check: image
     {{netns}} down --volumes --remove-orphans
-    {{netns}} up -d --build
+    {{netns}} up -d
     {{netns}} run --rm probe
     {{netns}} down --volumes --remove-orphans
 
 # Check that a copy goes dark while its camera is down (an established client connection too), comes back with it (source given by name), and still does after go2rtc restarts or stays down
-mirror-check:
+mirror-check: image
     {{mirror}} --profile client down --volumes --remove-orphans
-    {{mirror}} up -d --build dns camera cam cam-mirror
+    {{mirror}} up -d dns camera cam cam-mirror
     {{mirror}} run --rm client online
     {{mirror}} up -d held
     {{mirror}} kill camera
@@ -110,18 +117,16 @@ mirror-check:
     {{mirror}} logs --no-log-prefix cam-mirror
     {{mirror}} --profile client down --volumes --remove-orphans
 
-# Check webhook support: a camera goes down, then comes back, and a fake endpoint gets offline, then online (nothing at start)
-webhook-check:
+# Check webhook support: a camera goes down, then comes back, and its sentinel posts offline, then online to a fake endpoint (nothing at start)
+webhook-check: image
     {{webhook}} --profile check down --volumes --remove-orphans
-    {{webhook}} up -d --build camera cam cam-mirror receiver
-    {{webhook}} run --rm expect file online
-    {{webhook}} up -d --build cams-webhook
+    {{webhook}} up -d camera cam receiver cam-mirror
     {{webhook}} run --rm expect quiet 6
     {{webhook}} kill camera
     {{webhook}} run --rm expect offline 60
     {{webhook}} start camera
     {{webhook}} run --rm expect online 60
-    {{webhook}} logs --no-log-prefix cams-webhook
+    {{webhook}} logs --no-log-prefix cam-mirror
     {{webhook}} --profile check down --volumes --remove-orphans
 
 # Health per output of one copy (mode: copy): source state, clients, kbit/s, drops (just health c200)
@@ -134,16 +139,16 @@ docker_cli := "docker:28.5.2-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd
 webeditor_volume := "moonie-cams-webeditor-check"
 
 # Deploy a stack rendered with --host-dir the way a web editor (Portainer's) does: compose text only, files on the host
-webeditor-check: tools
+webeditor-check: image
     docker volume create {{webeditor_volume}}
-    docker run --rm -v {{quote(justfile_directory())}}:/work:ro -v {{webeditor_volume}}:/out -w /work {{tools}} sh -c "mkdir -p /out/src/tests && cp -R app.py go2rtc /out/src/ && cp -R tests/webeditor_check /out/src/tests/"
-    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v {{quote(justfile_directory() / "tests" / "webeditor_check")}}:/check:ro -e TOOLS={{tools}} -e CLI_IMAGE={{docker_cli}} {{docker_cli}} sh /check/check.sh
+    docker run --rm -v {{quote(justfile_directory() / "tests" / "webeditor_check")}}:/check:ro -v {{webeditor_volume}}:/out --entrypoint sh {{image}} -c "mkdir -p /out/src && cp /check/cameras.check.yaml /out/src/"
+    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v {{quote(justfile_directory() / "tests" / "webeditor_check")}}:/check:ro -e IMAGE={{image}} -e CLI_IMAGE={{docker_cli}} {{docker_cli}} sh /check/check.sh
 
 copy_check := "docker compose -p moonie-cams-copy-check -f .copy-check/out/compose.yml -f tests/copy_check/compose.override.yml"
 
 # Copy a test source to 2 RTSP, MJPEG and HLS clients; freeze and kill MJPEG, check the rest keep going
-copy-check: tools
+copy-check: tools image
     {{run}} sh -c "python app.py render tests/copy_check/cameras.check.yaml .copy-check/out && mkdir -p .copy-check/secrets && printf copycheck > .copy-check/secrets/COPYCHECK_OUTPUT_PASSWORD"
     -{{copy_check}} down --remove-orphans
-    {{copy_check}} up --build --abort-on-container-exit --exit-code-from checker
+    {{copy_check}} up --abort-on-container-exit --exit-code-from checker
     {{copy_check}} down --remove-orphans

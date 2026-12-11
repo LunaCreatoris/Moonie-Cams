@@ -49,7 +49,6 @@ def test_example_renders_one_service_per_camera(tmp_path):
         "cam-esp32-mirror",
         "cam-octoprint",
         "cam-octoprint-mirror",
-        "cams-webhook",
     ]
     assert compose["networks"]["lan"]["driver"] == "macvlan"
     assert len(files) == 5
@@ -368,30 +367,30 @@ def test_proxy_mode_refuses_a_location(tmp_path):
         render_one(tmp_path, **PROXY_CAM, location="Hall")
 
 
-def test_compose_builds_the_patched_go2rtc(tmp_path):
+def test_compose_runs_the_image_in_its_go2rtc_role(tmp_path):
     _, compose = render_one(tmp_path)
     service = compose["services"]["cam-cam"]
-    assert service["build"] == "./go2rtc"
-    assert service["image"] == app.GO2RTC_IMAGE
-    assert app.GO2RTC_IMAGE.startswith("ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p")
+    assert service["build"] == "./image"
+    assert service["image"] == app.IMAGE == f"ghcr.io/lunacreatoris/moonie-cams:{app.VERSION}"
+    assert service["command"] == ["go2rtc"]
 
 
-def test_render_copies_the_go2rtc_build_folder(tmp_path):
+def test_render_copies_the_image_sources(tmp_path):
     render_one(tmp_path)
-    for name in ("Dockerfile", "onvif-profile.patch", "NOTICE"):
-        copied = tmp_path / "out" / "go2rtc" / name
-        assert copied.read_bytes() == (ROOT / "go2rtc" / name).read_bytes()
+    out = tmp_path / "out" / "image"
+    for name in ("Dockerfile", "moonie-cams.sh", "app.py", "go2rtc/onvif-profile.patch", "go2rtc/NOTICE"):
+        assert (out / name).read_bytes() == (ROOT / name).read_bytes()
     # Rendering twice into the same folder refills it in place
     render_one(tmp_path)
 
 
 def test_go2rtc_is_built_from_the_pinned_upstream(tmp_path):
-    dockerfile = (ROOT / "go2rtc" / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     froms = re.findall(r"^FROM (?:--platform=\S+ )?(\S+)", dockerfile, re.MULTILINE)
     assert froms[0].startswith("golang:1.26") and "@sha256:" in froms[0]
-    assert froms[-1].startswith("alexxit/go2rtc:1.9.15@sha256:")
+    assert "alexxit/go2rtc:1.9.15@sha256:e098de5c2f8040dc3d4784ed2d5cfdac3b0979f9349afe587ef6a670a14b9f4d" in froms
     # Every patch in the folder, sorted, each one able to fail the build
-    assert "COPY *.patch /patches/" in dockerfile and "LC_ALL=C sort" in dockerfile and "set -e" in dockerfile
+    assert "COPY go2rtc/*.patch /patches/" in dockerfile and "LC_ALL=C sort" in dockerfile and "set -e" in dockerfile
     assert "git apply" in dockerfile and "CGO_ENABLED=0" in dockerfile and "-trimpath" in dockerfile
 
 
@@ -464,8 +463,7 @@ def test_proxy_mode_restreams_with_the_camera_account(tmp_path):
 def test_proxy_service_shares_the_copy_network(tmp_path):
     _, compose = render_one(tmp_path, ptz_hold=8, **PROXY_CAM)
     proxy = compose["services"]["cam-cam-onvif"]
-    assert proxy["build"] == "./proxy"
-    assert proxy["image"] == app.PROXY_IMAGE
+    assert (proxy["build"], proxy["image"], proxy["command"]) == ("./image", app.IMAGE, ["onvif-proxy"])
     assert proxy["network_mode"] == "service:cam-cam"
     assert proxy["depends_on"] == ["cam-cam"]
     assert "networks" not in proxy and "ports" not in proxy
@@ -500,8 +498,9 @@ def test_the_proxy_check_runs_the_proxy_as_the_rendered_compose_does(tmp_path):
     rendered = compose["services"]["cam-cam-onvif"]
     check = yaml.safe_load((ROOT / "tests" / "netns" / "compose.yml").read_text(encoding="utf-8"))
     checked = check["services"]["cam-onvif"]
-    for key in ("cap_drop", "cap_add", "read_only", "security_opt", "tmpfs"):
+    for key in ("cap_drop", "cap_add", "read_only", "security_opt", "tmpfs", "command"):
         assert checked[key] == rendered[key]
+    assert checked["image"] == "${CAMS_IMAGE:?set by just proxy-check}"
 
 
 @pytest.mark.parametrize("level", ["all", "writes", "off"])
@@ -552,31 +551,41 @@ def test_copy_check_cameras_render_one_copy_with_every_output(tmp_path):
 def test_proxied_copy_runs_the_patched_go2rtc(tmp_path):
     config, compose = render_one(tmp_path, **PROXY_CAM)
     service = compose["services"]["cam-cam"]
-    assert (service["build"], service["image"]) == ("./go2rtc", app.GO2RTC_IMAGE)
+    assert (service["build"], service["image"], service["command"]) == ("./image", app.IMAGE, ["go2rtc"])
     # Nothing to advertise: go2rtc's ONVIF server is off, the proxy relays the camera's profiles.
     assert onvif_env(compose) == {}
     assert "/onvif/" not in config["api"]["allow_paths"]
 
 
-def test_render_copies_the_proxy_build_folder(tmp_path, monkeypatch):
-    # A source folder as a local test run leaves it, with bytecode next to the code
-    source = tmp_path / "proxy"
-    shutil.copytree(ROOT / "proxy", source, ignore=shutil.ignore_patterns("__pycache__"))
-    (source / "__pycache__").mkdir()
-    (source / "__pycache__" / "onvif_proxy.cpython-313.pyc").write_bytes(b"")
-    monkeypatch.setattr(app, "PROXY_DIR", source)
+def test_render_copies_no_bytecode_into_the_image_sources(tmp_path, monkeypatch):
+    # A source tree as a local test run leaves it, with bytecode next to the code
+    source = tmp_path / "src"
+    for name in app.IMAGE_SOURCES:
+        if (ROOT / name).is_dir():
+            shutil.copytree(ROOT / name, source / name, ignore=shutil.ignore_patterns("__pycache__"))
+        else:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, source / name)
+    for folder in ("proxy", "go2rtc"):
+        (source / folder / "__pycache__").mkdir()
+        (source / folder / "__pycache__" / "x.cpython-313.pyc").write_bytes(b"")
+    (source / "go2rtc" / "stray.pyc").write_bytes(b"")
+    monkeypatch.setattr(app, "ROOT_DIR", source)
     render_one(tmp_path, **PROXY_CAM)
-    out = tmp_path / "out" / "proxy"
-    for name in ("Dockerfile", ".dockerignore", "onvif_proxy.py", "requirements.txt"):
-        assert (out / name).read_bytes() == (ROOT / "proxy" / name).read_bytes()
-    assert not (out / "__pycache__").exists()
+    out = tmp_path / "out" / "image"
+    copied = sorted(path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file())
+    assert not [name for name in copied if "__pycache__" in name or name.endswith(".pyc")]
+    assert "proxy/onvif_proxy.py" in copied and "proxy/requirements.txt" in copied
     # Rendering twice into the same folder refills it in place
     render_one(tmp_path, **PROXY_CAM)
 
 
-def test_proxy_folder_is_copied_only_when_a_camera_needs_it(tmp_path):
-    render_one(tmp_path)
-    assert not (tmp_path / "out" / "proxy").exists()
+def test_no_role_has_a_build_folder_of_its_own(tmp_path):
+    render_env(
+        tmp_path, HOOK_ENV, [{"name": "cam", "input": "rtsp", "outputs": ["onvif"], "ip": "198.51.100.20", **PROXY_CAM}]
+    )
+    out = tmp_path / "out"
+    assert sorted(path.name for path in out.iterdir() if path.is_dir()) == ["image"]
 
 
 def test_proxy_gets_the_configured_mac(tmp_path):
@@ -612,7 +621,7 @@ def test_bad_profile_keys_are_refused(tmp_path, cam, message):
 
 def test_justfile_builds_the_image_compose_uses():
     justfile = (ROOT / "justfile").read_text(encoding="utf-8")
-    assert f'go2rtc_image := "{app.GO2RTC_IMAGE}"' in justfile
+    assert f'image := "{app.IMAGE}"' in justfile
 
 
 @pytest.mark.parametrize(
@@ -792,10 +801,10 @@ def test_same_format_error_names_copy_mode(tmp_path):
         render_one(tmp_path, outputs=["rtsp"])
 
 
-@pytest.mark.parametrize("requirements", ["requirements.txt", "proxy/requirements.txt"])
+@pytest.mark.parametrize("requirements", ["requirements.txt", "requirements-dev.txt", "proxy/requirements.txt"])
 def test_every_pinned_package_carries_its_hashes(requirements):
-    # pip turns hash checking on for a whole install as soon as one line has a hash, and the tool
-    # image installs the proxy's file too: both files carry them.
+    # pip turns hash checking on for a whole install as soon as one line has a hash, and the image
+    # installs the proxy's file too: every file carries them.
     text = (ROOT / requirements).read_text(encoding="utf-8").replace("\\\n", " ")
     pins = [line for line in text.splitlines() if "==" in line]
     assert pins
@@ -803,9 +812,12 @@ def test_every_pinned_package_carries_its_hashes(requirements):
         assert re.search(r"--hash=sha256:[0-9a-f]{64}", pin), pin
 
 
-def test_the_proxy_image_installs_only_hashed_packages():
-    dockerfile = (ROOT / "proxy" / "Dockerfile").read_text(encoding="utf-8")
-    assert "pip install --no-cache-dir --no-deps --require-hashes -r /tmp/requirements.txt" in dockerfile
+def test_the_image_installs_only_hashed_wheels():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    installs = [line for line in dockerfile.splitlines() if "pip install" in line]
+    assert len(installs) == 2
+    for line in installs:
+        assert "pip install --no-cache-dir --no-deps --require-hashes --only-binary=:all: -r /tmp/" in line
 
 
 # State mirror: a sentinel next to every copy closes it while its source is down.
@@ -884,9 +896,7 @@ def test_mirror_never_leaks_the_account(tmp_path, source):
 def test_every_copy_gets_a_sentinel_by_default(tmp_path):
     _, compose = render_one(tmp_path, source="rtsp://cams:${KEY}@192.0.2.2/s1")
     mirror = compose["services"]["cam-cam-mirror"]
-    assert mirror["build"] == "./sentinel"
-    # Bumped with every change to sentinel/
-    assert mirror["image"] == app.SENTINEL_IMAGE
+    assert (mirror["build"], mirror["image"], mirror["command"]) == ("./image", app.IMAGE, ["sentinel"])
     assert mirror["container_name"] == "cams-cam-mirror"
     assert mirror["restart"] == "unless-stopped"
     assert mirror["network_mode"] == "service:cam-cam"
@@ -898,7 +908,6 @@ def test_every_copy_gets_a_sentinel_by_default(tmp_path):
         "MIRROR_PORT": "554",
         "WATCH_PORT": "554",
         "CAMERA": "cam",
-        "STATE_DIR": "/state",
     }
 
 
@@ -966,24 +975,9 @@ def test_a_scoped_ipv6_source_needs_the_opt_out(tmp_path):
         render_one(tmp_path, source="rtsp://[fe80::1%25eth0]:554/s1")
 
 
-def test_render_copies_the_sentinel_build_folder(tmp_path, monkeypatch):
-    source = tmp_path / "sentinel"
-    shutil.copytree(ROOT / "sentinel", source, ignore=shutil.ignore_patterns("__pycache__"))
-    (source / "__pycache__").mkdir()
-    (source / "__pycache__" / "sentinel.cpython-313.pyc").write_bytes(b"")
-    monkeypatch.setattr(app, "SENTINEL_DIR", source)
-    render_one(tmp_path)
-    out = tmp_path / "out" / "sentinel"
-    for name in ("Dockerfile", ".dockerignore", "sentinel.py"):
-        assert (out / name).read_bytes() == (ROOT / "sentinel" / name).read_bytes()
-    assert not (out / "__pycache__").exists()
-    render_one(tmp_path)
-
-
-def test_sentinel_image_is_pinned():
-    text = (ROOT / "sentinel" / "Dockerfile").read_text(encoding="utf-8")
-    assert re.search(r"^FROM [^\s]+@sha256:[0-9a-f]{64}$", text, re.M)
-    assert re.search(r"apt-get install [^\n]*\bnftables=[0-9][^\s]*", text)
+def test_the_image_pins_nft():
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"^RUN apk add --no-cache nftables=[0-9][^\s]*$", text, re.M)
 
 
 def test_the_mirror_check_runs_the_sentinel_as_the_rendered_compose_does(tmp_path):
@@ -991,14 +985,16 @@ def test_the_mirror_check_runs_the_sentinel_as_the_rendered_compose_does(tmp_pat
     rendered = compose["services"]["cam-cam-mirror"]
     check = yaml.safe_load((ROOT / "tests" / "mirror" / "compose.yml").read_text(encoding="utf-8"))
     checked = check["services"]["cam-mirror"]
-    for key in ("cap_drop", "cap_add", "read_only", "security_opt", "restart"):
+    for key in ("cap_drop", "cap_add", "read_only", "security_opt", "restart", "command"):
         assert checked[key] == rendered[key]
     assert checked["network_mode"] == "service:cam"
+    assert checked["image"] == "${CAMS_IMAGE:?set by just mirror-check}"
 
 
-# Webhook support: the sentinels write their state to a shared volume, cams-webhook posts each change.
+# Webhook support: each sentinel posts its own camera's state changes (sentinel/webhook.py).
 
-HOOK_ENV = {"CAMS_WEBHOOK_URL": "http://n8n:5678/webhook/abc", "CAMS_WEBHOOK_NETWORK": "proxy"}
+HOOK_ENV = {"CAMS_WEBHOOK_URL": "http://n8n:5678/webhook/abc"}
+HOOK_KEYS = {"CAMS_WEBHOOK_URL", "CAMS_WEBHOOK_ON_START", "WEBHOOK_HOST"}
 
 
 def render_env(tmp_path: Path, env: dict, cameras: list[dict] | None = None) -> dict:
@@ -1014,72 +1010,46 @@ def render_env(tmp_path: Path, env: dict, cameras: list[dict] | None = None) -> 
     return yaml.safe_load((out / "compose.yml").read_text(encoding="utf-8"))
 
 
-def test_sentinel_writes_its_state_to_the_shared_volume(tmp_path):
-    _, compose = render_one(tmp_path)
-    mirror = compose["services"]["cam-cam-mirror"]
-    assert mirror["volumes"] == ["state:/state"]
-    assert mirror["environment"]["CAMERA"] == "cam"
-    assert mirror["environment"]["STATE_DIR"] == "/state"
-    assert compose["volumes"] == {"state": {}}
-    # The root stays read-only: only the volume is writable
-    assert mirror["read_only"] is True
-
-
-def test_the_sentinel_image_is_bumped_for_the_state_file():
-    assert app.SENTINEL_IMAGE == "ghcr.io/lunacreatoris/moonie-cams-sentinel:3"
-
-
-def test_one_webhook_service_per_project(tmp_path):
+def test_with_a_url_every_sentinel_posts_its_own_changes(tmp_path):
     cameras = [
         {"name": "a", "input": "rtsp", "source": "rtsp://192.0.2.2/s1", "outputs": ["onvif"], "ip": "198.51.100.20"},
         {"name": "b", "input": "rtsp", "source": "rtsp://192.0.2.3/s1", "outputs": ["onvif"], "ip": "198.51.100.21"},
     ]
     compose = render_env(tmp_path, HOOK_ENV, cameras)
-    hooks = [name for name in compose["services"] if "webhook" in name]
-    assert hooks == ["cams-webhook"]
-    service = compose["services"]["cams-webhook"]
-    assert service["build"] == "./webhook"
-    assert service["image"] == app.WEBHOOK_IMAGE == "ghcr.io/lunacreatoris/moonie-cams-webhook:2"
-    # No container_name: compose names it <project>-cams-webhook-1, unique per project
-    assert "container_name" not in service
-    assert service["restart"] == "unless-stopped"
-    assert service["volumes"] == ["state:/state:ro"]
-    assert service["environment"] == {
-        # Taken from .env by docker compose: the URL never lands in the rendered folder
-        "CAMS_WEBHOOK_URL": "${CAMS_WEBHOOK_URL:-}",
-        "CAMS_WEBHOOK_ON_START": "${CAMS_WEBHOOK_ON_START:-false}",
-        "WEBHOOK_HOST": "moonie-cams",
-        "STATE_DIR": "/state",
-    }
-    assert service["networks"] == ["webhook"]
-    assert compose["networks"]["webhook"] == {
-        "external": True,
-        "name": "${CAMS_WEBHOOK_NETWORK:?set CAMS_WEBHOOK_NETWORK in .env}",
-    }
+    # No webhook service, no shared volume, no network of its own: the sentinels send it
+    assert not [name for name in compose["services"] if "webhook" in name]
+    assert "volumes" not in compose
+    assert list(compose["networks"]) == ["lan"]
+    for name in ("a", "b"):
+        mirror = compose["services"][f"cam-{name}-mirror"]
+        assert mirror["environment"] == {
+            "MIRROR_HOST": mirror["environment"]["MIRROR_HOST"],
+            "MIRROR_PORT": "554",
+            "WATCH_PORT": "554",
+            "CAMERA": name,
+            # Taken from .env by docker compose: the URL never lands in the rendered folder
+            "CAMS_WEBHOOK_URL": "${CAMS_WEBHOOK_URL:-}",
+            "CAMS_WEBHOOK_ON_START": "${CAMS_WEBHOOK_ON_START:-false}",
+            "WEBHOOK_HOST": "moonie-cams",
+        }
+        # The sentinel keeps its own hardening: NET_ADMIN only, a read-only root, nothing writable
+        assert (mirror["cap_add"], mirror["read_only"]) == (["NET_ADMIN"], True)
+        assert "volumes" not in mirror and "networks" not in mirror
     assert "abc" not in (tmp_path / "out" / "compose.yml").read_text(encoding="utf-8")
 
 
-def test_webhook_is_hardened(tmp_path):
-    service = render_env(tmp_path, HOOK_ENV)["services"]["cams-webhook"]
-    assert service["cap_drop"] == ["ALL"]
-    assert "cap_add" not in service
-    assert service["read_only"] is True
-    assert service["security_opt"] == ["no-new-privileges:true"]
-    assert "privileged" not in service and "ports" not in service
-
-
-def test_without_a_url_the_webhook_has_no_network(tmp_path):
-    for env in ({}, {"CAMS_WEBHOOK_URL": "", "CAMS_WEBHOOK_NETWORK": ""}, {"CAMS_WEBHOOK_NETWORK": "proxy"}):
+def test_without_a_url_no_sentinel_carries_webhook_settings(tmp_path):
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / app.WEBHOOK_TOKEN_KEY).write_text("t", encoding="utf-8")
+    for env in ({}, {"CAMS_WEBHOOK_URL": ""}, {"CAMS_WEBHOOK_URL": "  "}):
         compose = render_env(tmp_path, env)
-        service = compose["services"]["cams-webhook"]
-        assert service["network_mode"] == "none"
-        assert "networks" not in service
-        assert "webhook" not in compose.get("networks", {})
-
-
-def test_a_url_needs_the_network(tmp_path):
-    with pytest.raises(app.ConfigError, match=r"\.env: CAMS_WEBHOOK_NETWORK is required when CAMS_WEBHOOK_URL is set"):
-        render_env(tmp_path, {"CAMS_WEBHOOK_URL": "http://n8n:5678/webhook/abc"})
+        mirror = compose["services"]["cam-cam-mirror"]
+        assert not HOOK_KEYS & set(mirror["environment"])
+        assert "secrets" not in mirror
+        # Nor the token, a state volume or a webhook network
+        assert "cams_webhook_token" not in compose.get("secrets", {})
+        assert "volumes" not in compose and "webhook" not in compose.get("networks", {})
+        assert not [name for name in compose["services"] if "webhook" in name]
 
 
 @pytest.mark.parametrize("url", ["n8n:5678/webhook/abc", "ftp://n8n/abc", "http://"])
@@ -1090,46 +1060,43 @@ def test_a_url_must_be_http(tmp_path, url):
     assert "abc" not in str(err.value)
 
 
-@pytest.mark.parametrize("network", ["-proxy", "pro xy", "proxy$", "a/b"])
-def test_a_network_name_must_be_a_docker_name(tmp_path, network):
-    with pytest.raises(app.ConfigError, match=r"\.env: CAMS_WEBHOOK_NETWORK"):
-        render_env(tmp_path, {**HOOK_ENV, "CAMS_WEBHOOK_NETWORK": network})
+def test_the_old_webhook_network_is_ignored_with_a_warning(tmp_path, capsys):
+    compose = render_env(tmp_path, {**HOOK_ENV, "CAMS_WEBHOOK_NETWORK": "proxy"})
+    assert "webhook" not in compose["networks"]
+    assert "CAMS_WEBHOOK_NETWORK is no longer used" in capsys.readouterr().err
 
 
-def test_no_sentinel_means_no_webhook_and_no_volume(tmp_path):
-    _, compose = render_one(tmp_path, mirror_state=False)
-    assert "cams-webhook" not in compose["services"]
+def test_no_sentinel_means_no_webhook(tmp_path):
+    compose = render_env(
+        tmp_path,
+        HOOK_ENV,
+        [
+            {
+                "name": "cam",
+                "input": "rtsp",
+                "source": "rtsp://192.0.2.2/s1",
+                "outputs": ["onvif"],
+                "ip": "198.51.100.20",
+                "mirror_state": False,
+            }
+        ],
+    )
+    assert list(compose["services"]) == ["cam-cam"]
     assert "volumes" not in compose
-    assert not (tmp_path / "out" / "webhook").exists()
 
 
-def test_the_token_secret_is_mounted_only_when_its_file_exists(tmp_path):
+def test_the_token_secret_is_mounted_into_each_sentinel_only_when_its_file_exists(tmp_path):
     compose = render_env(tmp_path, HOOK_ENV)
-    assert "secrets" not in compose["services"]["cams-webhook"]
+    assert "secrets" not in compose["services"]["cam-cam-mirror"]
+    assert "cams_webhook_token" not in compose.get("secrets", {})
     (tmp_path / "secrets").mkdir()
     (tmp_path / "secrets" / "CAMS_WEBHOOK_TOKEN").write_text("t", encoding="utf-8")
     compose = render_env(tmp_path, HOOK_ENV)
-    service = compose["services"]["cams-webhook"]
+    service = compose["services"]["cam-cam-mirror"]
     assert service["secrets"] == [{"source": "cams_webhook_token", "target": "CAMS_WEBHOOK_TOKEN"}]
     assert compose["secrets"]["cams_webhook_token"] == {"file": "../secrets/CAMS_WEBHOOK_TOKEN"}
-
-
-def test_render_copies_the_webhook_build_folder(tmp_path):
-    render_env(tmp_path, HOOK_ENV)
-    out = tmp_path / "out" / "webhook"
-    for name in ("Dockerfile", ".dockerignore", "webhook.py"):
-        assert (out / name).read_bytes() == (ROOT / "webhook" / name).read_bytes()
-    assert not (out / "__pycache__").exists()
-
-
-def test_the_webhook_image_reuses_the_sentinel_base():
-    def base(folder):
-        text = (ROOT / folder / "Dockerfile").read_text(encoding="utf-8")
-        return re.search(r"^FROM (\S+)$", text, re.M).group(1)
-
-    assert base("webhook") == base("sentinel")
-    text = (ROOT / "webhook" / "Dockerfile").read_text(encoding="utf-8")
-    assert "USER 65534:65534" in text
+    # The copy itself never gets it
+    assert "cams_webhook_token" not in {secret["source"] for secret in compose["services"]["cam-cam"]["secrets"]}
 
 
 def effective_container_names(compose: dict) -> set[str]:
@@ -1146,14 +1113,11 @@ def test_two_projects_on_one_host_share_no_container_name(tmp_path):
 
     vlan10, vlan20 = stack("cams-vlan10", "garage", "198.51.100.20"), stack("cams-vlan20", "porch", "203.0.113.20")
     assert vlan10["name"] == "cams-vlan10" and vlan20["name"] == "cams-vlan20"
-    assert "cams-vlan10-cams-webhook-1" in effective_container_names(vlan10)
     assert not effective_container_names(vlan10) & effective_container_names(vlan20)
-    # Volumes and the macvlan network are project-scoped (no fixed name); only the endpoint's
-    # network is shared, on purpose
-    for compose in (vlan10, vlan20):
-        assert all("name" not in volume for volume in compose["volumes"].values())
+    # The macvlan network is project-scoped (no fixed name); each post names its project
+    for compose, camera in ((vlan10, "garage"), (vlan20, "porch")):
         assert "name" not in compose["networks"]["lan"]
-        assert compose["services"]["cams-webhook"]["environment"]["WEBHOOK_HOST"] == compose["name"]
+        assert compose["services"][f"cam-{camera}-mirror"]["environment"]["WEBHOOK_HOST"] == compose["name"]
 
 
 def test_the_project_name_defaults_to_moonie_cams(tmp_path):
@@ -1247,22 +1211,28 @@ def test_main_reads_the_env_file(tmp_path):
         ],
     )
     code = app.main(["render", str(cameras), str(tmp_path / "out"), f"--env={tmp_path / '.env'}"])
-    assert code == 1
+    assert code == 0
+    compose = yaml.safe_load((tmp_path / "out" / "compose.yml").read_text(encoding="utf-8"))
+    assert compose["services"]["cam-cam-mirror"]["environment"]["CAMS_WEBHOOK_URL"] == "${CAMS_WEBHOOK_URL:-}"
 
 
 def test_env_example_lists_the_webhook_keys():
     env = app.read_env(ROOT / ".env.example")
-    assert env["CAMS_WEBHOOK_URL"] == "" and env["CAMS_WEBHOOK_NETWORK"] == ""
+    assert env["CAMS_WEBHOOK_URL"] == "" and "CAMS_WEBHOOK_NETWORK" not in env
     assert env["CAMS_WEBHOOK_ON_START"] == "false"
 
 
-def test_the_webhook_check_runs_the_services_as_the_rendered_compose_does(tmp_path):
-    compose = render_env(tmp_path, HOOK_ENV)
+def test_the_webhook_check_runs_the_sentinel_as_the_rendered_compose_does(tmp_path):
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / app.WEBHOOK_TOKEN_KEY).write_text("t", encoding="utf-8")
+    rendered = render_env(tmp_path, HOOK_ENV)["services"]["cam-cam-mirror"]
     check = yaml.safe_load((ROOT / "tests" / "webhook" / "compose.yml").read_text(encoding="utf-8"))
-    for rendered, checked in (("cams-webhook", "cams-webhook"), ("cam-cam-mirror", "cam-mirror")):
-        for key in ("cap_drop", "read_only", "security_opt", "restart", "volumes"):
-            assert check["services"][checked][key] == compose["services"][rendered][key], (checked, key)
-    assert check["services"]["cam-mirror"]["environment"]["STATE_DIR"] == "/state"
+    checked = check["services"]["cam-mirror"]
+    for key in ("cap_drop", "cap_add", "read_only", "security_opt", "restart", "command", "secrets"):
+        assert checked[key] == rendered[key], key
+    assert checked["image"] == "${CAMS_IMAGE:?set by just webhook-check}"
+    assert HOOK_KEYS <= set(checked["environment"])
+    assert not [name for name in check["services"] if "webhook" in name]
 
 
 # Deploying with no just: tools/compose.yml renders, the rendered compose file runs on plain docker compose
@@ -1286,8 +1256,8 @@ def test_host_dir_names_files_and_secrets_by_their_host_path(tmp_path):
         "cam_output_password": {"file": "/opt/moonie-cams/secrets/CAM_OUTPUT_PASSWORD"},
         "cam_source_password": {"file": "/opt/moonie-cams/secrets/CAM_SOURCE_PASSWORD"},
     }
-    # The images are still built from the rendered folder when compose runs there
-    assert service["build"] == "./go2rtc"
+    # The image is still built from the rendered folder when compose runs there
+    assert service["build"] == "./image"
 
 
 def test_host_dir_names_the_webhook_token_by_its_host_path(tmp_path):
@@ -1295,7 +1265,7 @@ def test_host_dir_names_the_webhook_token_by_its_host_path(tmp_path):
     (tmp_path / "secrets" / app.WEBHOOK_TOKEN_KEY).write_text("token", encoding="utf-8")
     cam = {"name": "cam", "input": "rtsp", "source": "rtsp://192.0.2.2/s1", "outputs": ["onvif"], "ip": "198.51.100.20"}
     out = tmp_path / "out"
-    app.render(write_cameras(tmp_path, [cam]), out, host_dir="/srv/cams/out")
+    app.render(write_cameras(tmp_path, [cam]), out, env=HOOK_ENV, host_dir="/srv/cams/out")
     compose = yaml.safe_load((out / "compose.yml").read_text(encoding="utf-8"))
     assert compose["secrets"]["cams_webhook_token"] == {"file": "/srv/cams/secrets/CAMS_WEBHOOK_TOKEN"}
 
@@ -1327,17 +1297,16 @@ def test_main_takes_host_dir(tmp_path):
 def test_tools_compose_renders_like_just_render():
     tools = yaml.safe_load((ROOT / "tools" / "compose.yml").read_text(encoding="utf-8"))
     service = tools["services"]["render"]
-    # The repository root, the published tool image of this version (built as `just tools` does when it cannot be
-    # pulled), and nothing the stack's .env can rename
-    assert (service["build"], service["image"], service["volumes"]) == ("..", app.TOOLS_IMAGE, ["..:/work"])
-    assert app.TOOLS_IMAGE == f"ghcr.io/lunacreatoris/moonie-cams-tools:{app.VERSION}"
+    # The repository root, the published image of this version in its render role (built as `just image` does
+    # when it cannot be pulled), and nothing the stack's .env can rename
+    assert (service["build"], service["image"], service["volumes"]) == ("..", app.IMAGE, ["..:/work"])
     assert tools["name"] == "moonie-cams-tools"
     assert not (ROOT / "tools" / ".env").exists()
     assert service["network_mode"] == "none"
     assert service["working_dir"] == "/work"
     assert service["entrypoint"] + service["command"] == [
-        "python",
-        "app.py",
+        "sh",
+        "/app/moonie-cams.sh",
         "render",
         "cameras.yaml",
         "generated",
@@ -1345,7 +1314,7 @@ def test_tools_compose_renders_like_just_render():
     ]
     justfile = (ROOT / "justfile").read_text(encoding="utf-8")
     assert '"tools" / "compose.yml")}} run --rm render' in justfile
-    assert 'tools := "moonie-cams-tools"' in justfile
+    assert 'tools := "moonie-cams-test"' in justfile
 
 
 def test_rendered_compose_reads_only_what_env_example_sets(tmp_path):

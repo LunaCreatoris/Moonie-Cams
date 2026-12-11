@@ -1,4 +1,4 @@
-"""The go2rtc build: pinned upstream commit, patches tested in the build, one image tag."""
+"""The go2rtc build in the image: pinned upstream commit, patches tested in the build, one image tag."""
 
 import re
 from pathlib import Path
@@ -11,7 +11,7 @@ FULL_COMMIT = "7c05066c90ab6ad1fccb506d5f0408aa31ebe60f"
 
 
 def dockerfile() -> str:
-    return (GO2RTC / "Dockerfile").read_text(encoding="utf-8")
+    return (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
 
 def test_go2rtc_tag_is_checked_against_the_full_commit():
@@ -50,11 +50,14 @@ def test_onvif_reboot_is_refused_in_the_patch():
 
 
 def test_image_tag_is_the_same_everywhere():
-    tag = app.GO2RTC_IMAGE
-    assert tag == "ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p7"
-    assert f'go2rtc_image := "{tag}"' in (ROOT / "justfile").read_text(encoding="utf-8")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert set(re.findall(r"[\w./-]*moonie-cams-go2rtc:[\w.-]+", readme)) == {tag}
+    tag = app.IMAGE
+    assert tag == f"ghcr.io/lunacreatoris/moonie-cams:{app.VERSION}"
+    assert f'image := "{tag}"' in (ROOT / "justfile").read_text(encoding="utf-8")
+    # Every tagged image name in the docs and the tool compose file is this one
+    files = [ROOT / "README.md", ROOT / "tools" / "compose.yml", *sorted((ROOT / "wiki").rglob("*.md"))]
+    for path in files:
+        found = set(re.findall(r"ghcr\.io/lunacreatoris/moonie-cams[\w-]*:[\w.-]+", path.read_text(encoding="utf-8")))
+        assert found <= {tag}, (path.name, found)
 
 
 def test_onvif_identity_patch_is_built():
@@ -68,12 +71,13 @@ def test_onvif_identity_patch_is_built():
     assert "func TestDeviceServiceAnnouncesTheIdentity(" in patch
 
 
-def test_image_starts_through_the_secret_check():
+def test_the_go2rtc_role_starts_through_the_secret_check():
     text = dockerfile()
-    assert "COPY check-secrets.sh /usr/local/bin/check-secrets.sh\n" in text
-    # The upstream image's own entrypoint (tini) and command, with the check in between
-    assert 'ENTRYPOINT ["/sbin/tini", "--", "sh", "/usr/local/bin/check-secrets.sh"]\n' in text
-    assert 'CMD ["go2rtc", "-config", "/config/go2rtc.yaml"]\n' in text
+    assert "COPY go2rtc/ /app/go2rtc/\n" in text
+    assert 'ENTRYPOINT ["sh", "/app/moonie-cams.sh"]\n' in text
+    # The upstream image's own init (tini) and command, with the check in between
+    roles = (ROOT / "moonie-cams.sh").read_text(encoding="utf-8")
+    assert 'exec tini -- sh "$app/go2rtc/check-secrets.sh" go2rtc -config /config/go2rtc.yaml\n' in roles
 
 
 def test_onvif_check_covers_the_identity_and_the_secret_check():
@@ -87,7 +91,7 @@ def test_onvif_check_covers_the_identity_and_the_secret_check():
     assert "device GetDeviceInformation" in check and "device GetScopes" in check
     assert "onvif://www.onvif.org/location/Hall%202" in check
     # go2rtc itself starts through the image's entrypoint script
-    assert "sh /usr/local/bin/check-secrets.sh go2rtc -config /check/go2rtc.yaml &" in check
+    assert "sh /app/go2rtc/check-secrets.sh go2rtc -config /check/go2rtc.yaml &" in check
     # A secret holding a no-break space is refused by the image's own busybox sh
     assert "printf 'bad\\302\\240value'" in check
     # A camera password holding @ ^ : / and UTF-8 (Zone, Omega, U umlaut) reaches a camera through ${KEY_URL}
