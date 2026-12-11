@@ -750,10 +750,12 @@ be the path requested), and the 401 challenges with Digest, then Basic. A reques
 serve with the ONVIF server is left to it: the ONVIF server checks the same account as a
 WS-Security UsernameToken in the SOAP Header (PasswordDigest or PasswordText; more than one token
 is refused) or HTTP Digest or Basic, keeps the ONVIF Core PRE_AUTH calls open, and answers any
-other call with HTTP 401, the same challenge and a `ter:NotAuthorized` SOAP fault. Loopback
-clients (the container's healthcheck, its own ffmpeg) need no account, as upstream. Without
-`api.username` (`output_auth: false`) nothing changes. A token's `Created` time is not checked:
-clients' clocks drift, and over plain HTTP a token is no more secret than the answer it guards.
+other call with HTTP 401, the same challenge and a `ter:NotAuthorized` SOAP fault. A PasswordDigest
+token is accepted within 5 minutes of its `Created` time (clients take the time from
+GetSystemDateAndTime, which go2rtc answers from the same clock) and only once. The ONVIF body is
+capped at 1 MiB (413 above): it is read before the account is checked. Loopback clients (the
+container's healthcheck, its own ffmpeg) need no account, as upstream. Without `api.username`
+(`output_auth: false`) nothing changes.
 
 The image starts go2rtc through `go2rtc/check-secrets.sh` (between upstream's `tini` and its
 command, which are kept). The secret files hold the raw passwords. For every file `KEY` of
@@ -824,8 +826,10 @@ GetSystemDateAndTime, GetCapabilities and GetServices stay open; loopback needs 
   its address; UniFi Protect does).
 - go2rtc's ONVIF server answers `SystemReboot` with an `ActionNotSupported` fault and never
   restarts (`go2rtc/onvif-profile.patch`; upstream exits the whole copy a second later).
-- Output authentication does not encrypt anything, and does not stop replay: a Digest nonce is
-  valid 10 minutes and a WS-Security token's time is not checked.
+- Output authentication does not encrypt anything. Replay is bounded, not impossible: a
+  WS-Security digest token is accepted once, within 5 minutes of its time; go2rtc's own HTTP
+  Digest nonce is valid 10 minutes and its `qop=auth` response does not cover the body (the
+  ONVIF proxy accepts each response once). Basic and PasswordText are the password in clear.
 - With macvlan, the Docker host itself cannot reach the copies (other machines can). Run the
   clients on another host, or add a macvlan shim interface on the host.
 - Keep the host clock right (NTP): ONVIF clients may check the camera time.
