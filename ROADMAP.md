@@ -22,6 +22,11 @@ What is deferred, and why. Each item says what it is and the reason it waits, wa
 - **go2rtc's own HTTP Digest does not track `nc`**: a captured response is replayable for the nonce's 10
   minutes, with any body. The ONVIF proxy already accepts each response once; doing the same in the patch
   needs a bounded cache like the WS-Security one.
+- **One image gives every role the tools of the others.** Since 2.1.0 the onvif-proxy, sentinel and render
+  containers also carry curl, ffmpeg, pip and nft (and go2rtc carries nft), which a compromised process could use.
+  Kept because the capabilities each service grants, not the files present, bound what a role can do (no setuid
+  file, no file capability, checked by `just roles-check`), and one published image is simpler to release and pin.
+  Later, if needed: slimmer per-role stages of the same Dockerfile, each with only its own program.
 - **go2rtc's default WebRTC STUN servers are public** (Google, Cloudflare): pin or empty them if the `webrtc` output is
   used.
 
