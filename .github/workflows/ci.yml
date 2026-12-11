@@ -1,0 +1,26 @@
+# The merge gate on GitHub: `just ci`, the same command as on a workstation, on linux/arm64, the platform the checks
+# run on locally (an Apple silicon Mac's Docker). The workflow only installs just; every step is a recipe. The
+# release workflow calls it too, so a tag is published only once its commit passes the gate.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: 1.58.0
+      - run: just ci

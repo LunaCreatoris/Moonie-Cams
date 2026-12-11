@@ -8,9 +8,10 @@
 name: moonie-cams-tools
 services:
   render:
-    # The same tool image as `just tools` (Dockerfile at the repository root)
+    # The published tool image of this version (TOOLS_IMAGE in app.py), pulled when missing; built from the
+    # Dockerfile at the repository root, as `just tools` builds it, when it cannot be pulled
     build: ..
-    image: moonie-cams-tools
+    image: ghcr.io/lunacreatoris/moonie-cams-tools:1.0.1
     volumes:
       - ..:/work
     working_dir: /work

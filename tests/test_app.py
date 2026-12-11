@@ -373,7 +373,7 @@ def test_compose_builds_the_patched_go2rtc(tmp_path):
     service = compose["services"]["cam-cam"]
     assert service["build"] == "./go2rtc"
     assert service["image"] == app.GO2RTC_IMAGE
-    assert app.GO2RTC_IMAGE.startswith("moonie-cams-go2rtc:1.9.15-p")
+    assert app.GO2RTC_IMAGE.startswith("ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p")
 
 
 def test_render_copies_the_go2rtc_build_folder(tmp_path):
@@ -1026,7 +1026,7 @@ def test_sentinel_writes_its_state_to_the_shared_volume(tmp_path):
 
 
 def test_the_sentinel_image_is_bumped_for_the_state_file():
-    assert app.SENTINEL_IMAGE == "moonie-cams-sentinel:3"
+    assert app.SENTINEL_IMAGE == "ghcr.io/lunacreatoris/moonie-cams-sentinel:3"
 
 
 def test_one_webhook_service_per_project(tmp_path):
@@ -1039,7 +1039,7 @@ def test_one_webhook_service_per_project(tmp_path):
     assert hooks == ["cams-webhook"]
     service = compose["services"]["cams-webhook"]
     assert service["build"] == "./webhook"
-    assert service["image"] == app.WEBHOOK_IMAGE == "moonie-cams-webhook:2"
+    assert service["image"] == app.WEBHOOK_IMAGE == "ghcr.io/lunacreatoris/moonie-cams-webhook:2"
     # No container_name: compose names it <project>-cams-webhook-1, unique per project
     assert "container_name" not in service
     assert service["restart"] == "unless-stopped"
@@ -1327,8 +1327,10 @@ def test_main_takes_host_dir(tmp_path):
 def test_tools_compose_renders_like_just_render():
     tools = yaml.safe_load((ROOT / "tools" / "compose.yml").read_text(encoding="utf-8"))
     service = tools["services"]["render"]
-    # The repository root, the tool image of `just tools`, and nothing the stack's .env can rename
-    assert (service["build"], service["image"], service["volumes"]) == ("..", "moonie-cams-tools", ["..:/work"])
+    # The repository root, the published tool image of this version (built as `just tools` does when it cannot be
+    # pulled), and nothing the stack's .env can rename
+    assert (service["build"], service["image"], service["volumes"]) == ("..", app.TOOLS_IMAGE, ["..:/work"])
+    assert app.TOOLS_IMAGE == f"ghcr.io/lunacreatoris/moonie-cams-tools:{app.VERSION}"
     assert tools["name"] == "moonie-cams-tools"
     assert not (ROOT / "tools" / ".env").exists()
     assert service["network_mode"] == "none"

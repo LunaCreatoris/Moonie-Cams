@@ -5,7 +5,9 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
 tools := "moonie-cams-tools"
 # Keep in step with GO2RTC_IMAGE in app.py (a test checks it)
-go2rtc_image := "moonie-cams-go2rtc:1.9.15-p7"
+go2rtc_image := "ghcr.io/lunacreatoris/moonie-cams-go2rtc:1.9.15-p7"
+# The linter of the GitHub Actions workflows, pinned by tag and digest; its image ships ShellCheck too
+actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
 run := "docker run --rm -v " + quote(justfile_directory()) + ":/work -w /work " + tools
 compose := "docker compose --env-file .env -f generated/compose.yml"
 netns := "docker compose -f " + quote(justfile_directory() / "tests" / "netns" / "compose.yml")
@@ -30,8 +32,17 @@ check: test
     docker compose --env-file .env.example -f .check/compose.yml config --quiet
     docker compose -f tools/compose.yml config --quiet
 
-# The merge gate, and the only CI: lint, every test, then render and validate the example
-ci: check
+# Lint the GitHub Actions workflows (actionlint) and their scripts (ShellCheck)
+lint-workflows:
+    docker run --rm -v {{quote(justfile_directory())}}:/repo:ro -w /repo {{actionlint_image}}
+    docker run --rm -v {{quote(justfile_directory())}}:/repo:ro -w /repo --entrypoint sh {{actionlint_image}} -c "shellcheck .github/scripts/*.sh"
+
+# The merge gate, the same on a workstation and on GitHub Actions: the workflows, lint, every test, then render and validate the example
+ci: lint-workflows check
+
+# Print, as JSON, every image a release publishes (app.py's PUBLISHED_IMAGES): what the release workflow builds
+images: tools
+    @{{run}} python -c 'import json, app; print(json.dumps(app.published_images()))'
 
 # Render cameras.yaml into generated/ (one go2rtc config per camera, plus compose.yml), as tools/compose.yml does without just
 render: tools
