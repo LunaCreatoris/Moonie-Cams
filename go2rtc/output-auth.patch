@@ -11,6 +11,11 @@ with WS-Security UsernameToken or HTTP Digest, could not add the camera. This pa
   (GetSystemDateAndTime, GetWsdlUrl, GetServices, GetServiceCapabilities, GetCapabilities,
   GetHostname, GetEndpointReference) stay open, as the spec asks. Anything else without valid
   credentials gets HTTP 401, a Digest and Basic challenge and a ter:NotAuthorized SOAP fault;
+- accepts a PasswordDigest token only within 5 minutes of its Created time (clients take the
+  time from GetSystemDateAndTime, open and answered from the same clock) and only once (a
+  bounded cache of the tokens seen in that window);
+- caps the ONVIF request body at 1 MiB (413 above), since it is read before the account is
+  checked;
 - checks the account before it reads the operation, so an empty first POST (how a Digest
   client asks for its challenge) gets the 401, not a 400;
 - keeps upstream's rule that loopback clients need no account unless api.local_auth is set.
@@ -440,17 +445,20 @@ index 0000000..c5faff8
 +}
 diff --git a/internal/onvif/auth_test.go b/internal/onvif/auth_test.go
 new file mode 100644
-index 0000000..29baaf6
+index 0000000..7e70219
 --- /dev/null
 +++ b/internal/onvif/auth_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,170 @@
 +package onvif
 +
 +import (
++	"crypto/sha1"
++	"encoding/base64"
 +	"net/http"
 +	"net/http/httptest"
 +	"strings"
 +	"testing"
++	"time"
 +
 +	"github.com/AlexxIT/go2rtc/internal/api"
 +	"github.com/stretchr/testify/require"
@@ -534,11 +542,119 @@ index 0000000..29baaf6
 +	w = call("", lanClient, func(r *http.Request) { r.SetBasicAuth("cams", "s3cret") })
 +	require.Equal(t, http.StatusBadRequest, w.Code)
 +}
++
++// digestToken is a WS-Security PasswordDigest UsernameToken, computed here independently.
++func digestToken(pass, nonce string, created time.Time) string {
++	stamp := created.UTC().Format("2006-01-02T15:04:05.000Z")
++	sum := sha1.Sum([]byte(nonce + stamp + pass))
++	return `<Security><UsernameToken><Username>cams</Username>` +
++		`<Password Type="...#PasswordDigest">` + base64.StdEncoding.EncodeToString(sum[:]) + `</Password>` +
++		`<Nonce>` + base64.StdEncoding.EncodeToString([]byte(nonce)) + `</Nonce>` +
++		`<Created>` + stamp + `</Created></UsernameToken></Security>`
++}
++
++func atTime(t *testing.T, now time.Time) {
++	tokenNow = func() time.Time { return now }
++	replaySeen = map[string]time.Time{}
++	t.Cleanup(func() {
++		tokenNow = time.Now
++		replaySeen = map[string]time.Time{}
++	})
++}
++
++func TestOnvifDigestTokenWithinFiveMinutes(t *testing.T) {
++	withAccount(t)
++	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++	atTime(t, now)
++	for i, c := range []struct {
++		offset time.Duration
++		ok     bool
++	}{{0, true}, {4 * time.Minute, true}, {-4 * time.Minute, true}, {6 * time.Minute, false}, {-6 * time.Minute, false}} {
++		nonce := "nonce-" + string(rune('a'+i))
++		w := call(soap("GetProfiles", digestToken("s3cret", nonce, now.Add(c.offset))), lanClient, nil)
++		if c.ok {
++			require.Equal(t, http.StatusOK, w.Code, c.offset)
++		} else {
++			require.Equal(t, http.StatusUnauthorized, w.Code, c.offset)
++		}
++	}
++}
++
++func TestOnvifDigestTokenReplay(t *testing.T) {
++	withAccount(t)
++	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++	atTime(t, now)
++	body := soap("GetProfiles", digestToken("s3cret", "nonce-1", now))
++	require.Equal(t, http.StatusOK, call(body, lanClient, nil).Code)
++	require.Equal(t, http.StatusUnauthorized, call(body, lanClient, nil).Code)
++	// The same token on another call is a replay too
++	moved := soap("GetStreamUri", digestToken("s3cret", "nonce-1", now))
++	require.Equal(t, http.StatusUnauthorized, call(moved, lanClient, nil).Code)
++	// A wrong digest is never remembered
++	wrong := soap("GetProfiles", digestToken("wrong", "nonce-2", now))
++	require.Equal(t, http.StatusUnauthorized, call(wrong, lanClient, nil).Code)
++	require.Equal(t, http.StatusOK, call(soap("GetProfiles", digestToken("s3cret", "nonce-2", now)), lanClient, nil).Code)
++}
++
++func TestOnvifReplayCacheIsBounded(t *testing.T) {
++	withAccount(t)
++	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++	atTime(t, now)
++	for i := 0; i < replayMax; i++ {
++		replaySeen[string(rune(i))] = now.Add(time.Minute)
++	}
++	// Full of live tokens: a new one is refused
++	body := soap("GetProfiles", digestToken("s3cret", "fresh", now))
++	require.Equal(t, http.StatusUnauthorized, call(body, lanClient, nil).Code)
++	// Once they expire they make room again
++	tokenNow = func() time.Time { return now.Add(2 * time.Minute) }
++	body = soap("GetProfiles", digestToken("s3cret", "fresh", now.Add(2*time.Minute)))
++	require.Equal(t, http.StatusOK, call(body, lanClient, nil).Code)
++}
++
++func TestOnvifBodyIsCapped(t *testing.T) {
++	big := soap("GetSystemDateAndTime", strings.Repeat(" ", maxBodySize))
++	require.Equal(t, http.StatusRequestEntityTooLarge, call(big, lanClient, nil).Code)
++	withAccount(t)
++	require.Equal(t, http.StatusRequestEntityTooLarge, call(big, lanClient, nil).Code)
++	require.Equal(t, http.StatusOK, call(soap("GetSystemDateAndTime", ""), lanClient, nil).Code)
++}
 diff --git a/internal/onvif/onvif.go b/internal/onvif/onvif.go
-index 05656bf..c9edb1a 100644
+index 05656bf..10723ad 100644
 --- a/internal/onvif/onvif.go
 +++ b/internal/onvif/onvif.go
-@@ -91,6 +91,18 @@ func onvifDeviceService(w http.ResponseWriter, r *http.Request) {
+@@ -2,12 +2,15 @@ package onvif
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"io"
+ 	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"strconv"
+ 	"strings"
++	"sync"
++	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+@@ -84,13 +87,32 @@ func streamOnvif(rawURL string) (core.Producer, error) {
+ }
+ 
+ func onvifDeviceService(w http.ResponseWriter, r *http.Request) {
+-	b, err := io.ReadAll(r.Body)
++	// The body is read before the account is checked: cap it, so that a client without the
++	// account cannot make the server buffer an unbounded body.
++	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+ 	if err != nil {
++		var tooLarge *http.MaxBytesError
++		if errors.As(err, &tooLarge) {
++			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
++			return
++		}
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
  	}
  
  	operation := onvif.GetRequestAction(b)
@@ -557,7 +673,7 @@ index 05656bf..c9edb1a 100644
  	if operation == "" {
  		http.Error(w, "malformed request body", http.StatusBadRequest)
  		return
-@@ -264,3 +276,22 @@ func apiOnvif(w http.ResponseWriter, r *http.Request) {
+@@ -264,3 +286,71 @@ func apiOnvif(w http.ResponseWriter, r *http.Request) {
  
  	api.ResponseSources(w, items)
  }
@@ -576,16 +692,65 @@ index 05656bf..c9edb1a 100644
 +	}
 +	user, pass := api.Account()
 +	if found && token.Check(user, pass) {
-+		return true, false
++		return tokenAccepted(token), false
 +	}
 +	return api.Authorized(r)
 +}
++
++// No ONVIF request comes near this; a larger body gets 413 before anything is checked.
++const maxBodySize = 1 << 20
++
++// A PasswordDigest token is accepted this long either side of its Created time. Clients set
++// Created from GetSystemDateAndTime, which this server answers from the same clock, open to all.
++const tokenWindow = 5 * time.Minute
++
++// Tokens remembered against replay, at most: when the cache is full of live ones, a new token
++// is refused rather than an old one forgotten. Only tokens that passed the check get in.
++const replayMax = 16384
++
++var (
++	replayMu   sync.Mutex
++	replaySeen = map[string]time.Time{}
++	tokenNow   = time.Now
++)
++
++// tokenAccepted: a PasswordText token is the password itself, nothing to replay-check; a
++// PasswordDigest one must be fresh (tokenWindow) and never seen before.
++func tokenAccepted(token onvif.UsernameToken) bool {
++	if !token.Digest {
++		return true
++	}
++	created, ok := token.CreatedTime()
++	now := tokenNow()
++	if !ok || created.Before(now.Add(-tokenWindow)) || created.After(now.Add(tokenWindow)) {
++		return false
++	}
++	key := string(token.Nonce) + "\x00" + token.Created
++	replayMu.Lock()
++	defer replayMu.Unlock()
++	if until, seen := replaySeen[key]; seen && until.After(now) {
++		return false
++	}
++	if len(replaySeen) >= replayMax {
++		for k, until := range replaySeen {
++			if !until.After(now) {
++				delete(replaySeen, k)
++			}
++		}
++		if len(replaySeen) >= replayMax {
++			return false
++		}
++	}
++	// Kept as long as the token could still pass the window.
++	replaySeen[key] = now.Add(2 * tokenWindow)
++	return true
++}
 diff --git a/pkg/onvif/wsse.go b/pkg/onvif/wsse.go
 new file mode 100644
-index 0000000..ab3b3b0
+index 0000000..94a3fa0
 --- /dev/null
 +++ b/pkg/onvif/wsse.go
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,145 @@
 +package onvif
 +
 +import (
@@ -596,6 +761,7 @@ index 0000000..ab3b3b0
 +	"encoding/xml"
 +	"io"
 +	"strings"
++	"time"
 +)
 +
 +// UsernameToken is the WS-Security UsernameToken of a request's SOAP Header.
@@ -697,9 +863,19 @@ index 0000000..ab3b3b0
 +	return true
 +}
 +
-+// Check compares the token with an account, in constant time. Freshness (Created) is not
-+// checked: clients' clocks drift, and over plain HTTP a token is no more secret than the
-+// answer it protects.
++// CreatedTime is the token's Created time (xs:dateTime, UTC when it names no offset).
++func (t UsernameToken) CreatedTime() (time.Time, bool) {
++	if at, err := time.Parse(time.RFC3339Nano, t.Created); err == nil {
++		return at, true
++	}
++	if at, err := time.ParseInLocation("2006-01-02T15:04:05.999999999", t.Created, time.UTC); err == nil {
++		return at, true
++	}
++	return time.Time{}, false
++}
++
++// Check compares the token with an account, in constant time. Freshness and replay (Created,
++// Nonce) are the server's to check: it holds the clock and the tokens already seen.
 +func (t UsernameToken) Check(user, pass string) bool {
 +	if user == "" || subtle.ConstantTimeCompare([]byte(t.Username), []byte(user)) != 1 {
 +		return false
@@ -722,14 +898,15 @@ index 0000000..ab3b3b0
 +}
 diff --git a/pkg/onvif/wsse_test.go b/pkg/onvif/wsse_test.go
 new file mode 100644
-index 0000000..77011a4
+index 0000000..e46b6b2
 --- /dev/null
 +++ b/pkg/onvif/wsse_test.go
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,86 @@
 +package onvif
 +
 +import (
 +	"testing"
++	"time"
 +
 +	"github.com/stretchr/testify/require"
 +)
@@ -796,5 +973,18 @@ index 0000000..77011a4
 +	require.True(t, PreAuthOperations["GetSystemDateAndTime"])
 +	for _, op := range []string{"GetProfiles", "GetStreamUri", "GetSnapshotUri", "GetDeviceInformation", "SystemReboot"} {
 +		require.False(t, PreAuthOperations[op], op)
++	}
++}
++
++func TestCreatedTime(t *testing.T) {
++	want := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
++	for _, created := range []string{"2026-12-11T10:00:00Z", "2026-12-11T10:00:00.000Z", "2026-12-11T11:00:00+01:00", "2026-12-11T10:00:00"} {
++		at, ok := UsernameToken{Created: created}.CreatedTime()
++		require.True(t, ok, created)
++		require.True(t, at.Equal(want), created)
++	}
++	for _, created := range []string{"", "yesterday", "2026-12-11", "2026-13-01T00:00:00Z"} {
++		_, ok := UsernameToken{Created: created}.CreatedTime()
++		require.False(t, ok, created)
 +	}
 +}

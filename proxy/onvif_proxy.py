@@ -34,10 +34,18 @@ so that the restart policy starts this container again, into go2rtc's current na
 
 Every call but the ONVIF Core Specification's PRE_AUTH ones (GetSystemDateAndTime, GetCapabilities,
 GetServices...) must carry the camera account (ONVIF_USER and its password), checked here before
-anything is relayed (see authenticate): a WS-Security UsernameToken in the SOAP Header, or HTTP
-Digest or Basic. A lenient camera never answers a client that has no account. A call without
-credentials gets a 401 NotAuthorized fault, with the camera's own HTTP challenge when it has one,
-fetched with a fixed GetDeviceInformation (CHALLENGE_PROBE). OUTPUT_AUTH=off turns the check off.
+anything is relayed (see Guard): a WS-Security UsernameToken in the SOAP Header, or HTTP Digest or
+Basic. A lenient camera never answers a client that has no account. A PRE_AUTH call is open only in
+its plain shape: its own parameters, and WS-Security / WS-Addressing in the Header (see open_shape).
+A PasswordDigest token is accepted within TOKEN_WINDOW of its Created time and only once. HTTP
+Digest is answered with the proxy's own HMAC nonce (see Guard.challenge), never the camera's: the
+proxy checks it, then signs in to the camera itself. A call without credentials gets a 401
+NotAuthorized fault, with that challenge when the camera asks for HTTP Digest, which the proxy learns
+with a fixed GetDeviceInformation (CHALLENGE_PROBE) on /onvif/device_service. OUTPUT_AUTH=off turns
+the check off, and the client then authenticates with the camera directly.
+
+Only /onvif/ paths, and paths the camera itself named in an answer (a PullPoint subscription's
+address), are relayed (see PathGate): nothing a camera could decode into another path.
 
 Configured from the environment (see config_from_env); app.py writes it in compose.yml.
 """
@@ -53,15 +61,18 @@ import math
 import os
 import re
 import socket
+import struct
 import sys
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
 from flask import Flask, Response, request
 from lxml import etree
+from requests.auth import HTTPDigestAuth
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.http import parse_dict_header, parse_options_header
 
@@ -72,9 +83,18 @@ EVENTS_NS = "http://www.onvif.org/ver10/events/wsdl"
 SOAP_XML = "application/soap+xml; charset=utf-8"
 ONVIF_ERROR_NS = "http://www.onvif.org/ver10/error"
 
+
 # Calls anyone may make, with no account: the PRE_AUTH access class of the ONVIF Core
 # Specification. A client asks GetSystemDateAndTime first, for the clock offset its WS-Security
 # digest needs, and the others to find the services.
+def ns_key(namespace: str | None) -> str:
+    """A namespace as the proxy compares it: case and trailing slashes do not count.
+
+    A camera's parser may be lenient with either, so every check is made on this form.
+    """
+    return (namespace or "").strip().casefold().rstrip("/")
+
+
 PRE_AUTH = frozenset(
     {
         "GetSystemDateAndTime",
@@ -86,23 +106,46 @@ PRE_AUTH = frozenset(
         "GetEndpointReference",
     }
 )
+# What an open (PRE_AUTH) call may hold: each operation's own parameters (devicemgmt.wsdl, and every
+# service's GetServiceCapabilities, which has none), each holding text only. Anything else, an
+# operation nested inside one above all, needs the account: a camera may dispatch on it.
+PRE_AUTH_PARAMS = {
+    "GetSystemDateAndTime": frozenset(),
+    "GetWsdlUrl": frozenset(),
+    "GetServices": frozenset({"IncludeCapability"}),
+    "GetServiceCapabilities": frozenset(),
+    "GetCapabilities": frozenset({"Category"}),
+    "GetHostname": frozenset(),
+    "GetEndpointReference": frozenset(),
+}
+WSSE_NS = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
+WSU_NS = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
+# The elements an open call's Header may hold, by namespace: WS-Security's UsernameToken and
+# Timestamp, and the WS-Addressing message headers (2005/08 and the 2004/08 draft). Reference
+# parameters and properties are left out: they carry arbitrary elements.
+WSA_HEADERS = frozenset({"Action", "To", "MessageID", "ReplyTo", "FaultTo", "From", "RelatesTo", "Address"})
+OPEN_HEADERS = {
+    ns_key(WSSE_NS): frozenset({"Security", "UsernameToken", "Username", "Password", "Nonce"}),
+    ns_key(WSU_NS): frozenset({"Created", "Timestamp", "Expires"}),
+    ns_key("http://www.w3.org/2005/08/addressing"): WSA_HEADERS,
+    ns_key("http://schemas.xmlsoap.org/ws/2004/08/addressing"): WSA_HEADERS,
+}
 PASSWORD_DIGEST = "#PasswordDigest"
+# A PasswordDigest token is accepted this many seconds either side of its Created time, on the
+# proxy's clock or on the camera's (clients set Created from GetSystemDateAndTime, which is open).
+TOKEN_WINDOW = 300.0
+# How long the proxy's own HTTP Digest nonce stays valid (as go2rtc's); an older one is stale.
+DIGEST_NONCE_LIFETIME = 600.0
+# Credentials remembered against replay, at most: when the cache is full of live ones, a new one is
+# refused rather than an old one forgotten. Only credentials that passed the check get in.
+REPLAY_MAX = 16384
 # Sent to the camera, never the client's own call, to fetch its HTTP challenge for a client
-# that sent no credentials: a read that every camera requires an account for.
+# that sent no credentials: a read that every camera requires an account for, on a fixed path.
+CHALLENGE_PATH = "/onvif/device_service"
 CHALLENGE_PROBE = (
     b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>'
     b'<tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>'
 )
-# Digest algorithms (RFC 7616) and their hash
-DIGEST_HASHES = {"MD5": hashlib.md5, "SHA-256": hashlib.sha256}
-
-
-def ns_key(namespace: str | None) -> str:
-    """A namespace as the proxy compares it: case and trailing slashes do not count.
-
-    A camera's parser may be lenient with either, so every check is made on this form.
-    """
-    return (namespace or "").strip().casefold().rstrip("/")
 
 
 # Namespaces an operation (a child of Body) may be in: the ONVIF services, and WS-BaseNotification
@@ -619,100 +662,278 @@ def token_field(token, name: str):
     return found[0] if len(found) == 1 else None
 
 
-def check_token(token, account: tuple[str, str]) -> bool:
-    """A WS-Security UsernameToken against the account: PasswordDigest, Base64(SHA-1(nonce + created
-    + password)), or PasswordText. Created is not checked for freshness: clients' clocks drift, and
-    over plain HTTP a token is no more secret than the answer it guards."""
-    user, password = account
-    username, given = token_field(token, "Username"), token_field(token, "Password")
-    if username is None or given is None or not safe_equal((username.text or "").strip(), user):
-        return False
-    value = (given.text or "").strip()
-    if not given.get("Type", "").endswith(PASSWORD_DIGEST):
-        return safe_equal(value, password)
-    nonce_el, created_el = token_field(token, "Nonce"), token_field(token, "Created")
-    if nonce_el is None or created_el is None:
-        return False
+def open_shape(root) -> bool:
+    """True when an open (PRE_AUTH) call holds nothing a camera could read as another operation.
+
+    The Body's operation holds only its own parameters (PRE_AUTH_PARAMS), each with text only; the
+    Header holds only the WS-Security and WS-Addressing elements of OPEN_HEADERS. Anything else
+    sends the call through the credential check.
+    """
+    header, body = (next((el for el in root if localname(el) == name), None) for name in ("Header", "Body"))
+    (op,) = [el for el in body if isinstance(el.tag, str)]
+    allowed = PRE_AUTH_PARAMS.get(localname(op), frozenset())
+    for param in op:
+        if not isinstance(param.tag, str) or localname(param) not in allowed:
+            return False
+        if any(isinstance(el.tag, str) for el in param.iterdescendants()):
+            return False
+    if header is None:
+        return True
+    return all(
+        localname(el) in OPEN_HEADERS.get(ns_key(etree.QName(el).namespace), ())
+        for el in header.iterdescendants()
+        if isinstance(el.tag, str)
+    )
+
+
+def created_time(text: str) -> float | None:
+    """A WS-Security Created (xs:dateTime, UTC when it names no offset) as a Unix time, or None."""
+    if "T" not in text:
+        return None
     try:
-        nonce = base64.b64decode((nonce_el.text or "").strip(), validate=True)
-    except (binascii.Error, ValueError):
-        return False
-    created = (created_el.text or "").strip()
-    digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + password.encode()).digest()).decode()
-    return safe_equal(value, digest)
+        when = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.UTC)
+    return when.timestamp()
 
 
-def check_http(header: str, method: str, path: str, query: str, account: tuple[str, str]) -> bool:
-    """An Authorization header (Basic, or Digest computed on the camera's own challenge) against the
-    account. The camera checks a Digest nonce's freshness; the proxy checks the response, and that
-    its uri is the one requested, so a response seen for one call cannot open another path."""
-    user, password = account
-    scheme, _, rest = header.partition(" ")
-    if scheme.lower() == "basic":
+def camera_time(body: bytes) -> float | None:
+    """The UTC time a GetSystemDateAndTime answer gives, as a Unix time, or None."""
+    root = parse(body)
+    utc = next(root.iter("{*}UTCDateTime"), None) if root is not None and not has_dtd(root) else None
+    if utc is None:
+        return None
+    fields = ("Date/{*}Year", "Date/{*}Month", "Date/{*}Day", "Time/{*}Hour", "Time/{*}Minute", "Time/{*}Second")
+    try:
+        values = [int((utc.findtext("{*}" + path) or "").strip()) for path in fields]
+        return datetime.datetime(*values, tzinfo=datetime.UTC).timestamp()
+    except ValueError:
+        return None
+
+
+class ReplayCache:
+    """Credentials already used, each kept until its expiry (on `clock`); at most REPLAY_MAX live ones."""
+
+    def __init__(self, clock):
+        self.clock, self.seen, self.lock = clock, {}, threading.Lock()
+
+    def first_use(self, key, lifetime: float) -> bool:
+        """Record `key`; False when it was seen and is still live, or when the cache is full of live keys."""
+        now = self.clock()
+        with self.lock:
+            if self.seen.get(key, now) > now:
+                return False
+            if len(self.seen) >= REPLAY_MAX:
+                self.seen = {k: until for k, until in self.seen.items() if until > now}
+                if len(self.seen) >= REPLAY_MAX:
+                    return False
+            self.seen[key] = now + lifetime
+            return True
+
+
+REALM_RE = re.compile(r'(?i)\bdigest\b.*?\brealm="([\x20\x21\x23-\x5b\x5d-\x7e]{1,64})"')
+
+
+class Guard:
+    """The account check: who may reach the camera, and with what the proxy signs in to it.
+
+    `clock` (monotonic) ages the proxy's Digest nonces and the replay caches; `wall` is the UTC
+    time a token's Created is compared with. The nonce key is drawn at start: a nonce from before
+    a restart is refused, and the client is challenged again.
+    """
+
+    def __init__(self, account: tuple[str, str], clock, wall):
+        self.account, self.clock, self.wall = account, clock, wall
+        self.key = os.urandom(32)
+        self.tokens, self.digests = ReplayCache(clock), ReplayCache(clock)
+        self.camera_offset: float | None = None  # camera clock minus the proxy's, once seen
+
+    def learn_camera_clock(self, body: bytes) -> None:
+        """Keep the offset of the camera's clock, from a GetSystemDateAndTime answer."""
+        when = camera_time(body)
+        if when is not None:
+            self.camera_offset = when - self.wall().timestamp()
+
+    def authenticate(self, call: "Call", actions: list[str]) -> tuple[str, bool]:
+        """(verdict, proven): "ok" when the call may be relayed, "no-auth" when it carries no
+        credentials, "auth" when they are wrong or ambiguous, "stale" for a right HTTP Digest on an
+        old or used nonce. proven: the client gave the account, so the proxy may sign in to the
+        camera for it.
+
+        A PRE_AUTH call is open when it is the Body's one operation in its plain shape (see
+        open_shape) and every action header and WS-Addressing Action names a PRE_AUTH call too: a
+        camera may dispatch on either. A UsernameToken, when there is one, decides; otherwise the
+        Authorization header does.
+        """
+        root = parse(call.body, REQUEST_PARSER) if call.body else None
+        names = [split_action(a)[1] for a in actions]
+        if root is not None:
+            names += [split_action(wsa_action(el))[1] for el in root.iter("{*}Action")]
+        is_open = (
+            len(call.ops) == 1 and not call.ptz and all(n in PRE_AUTH for n in [*call.ops, *names]) and open_shape(root)
+        )
+        verdict = self.credentials(root)
+        return ("ok" if is_open else verdict), verdict == "ok"
+
+    def credentials(self, root) -> str:
+        tokens = username_tokens(root) if root is not None else []
+        if tokens is None:
+            return "auth"
+        if tokens:
+            return "ok" if self.check_token(tokens[0]) else "auth"
+        header = request.headers.get("Authorization")
+        if header is None:
+            return "no-auth"
+        return self.check_http(header, request.method, request.path, request.query_string.decode("latin-1"))
+
+    def fresh(self, created: float) -> bool:
+        now = self.wall().timestamp()
+        clocks = [now] if self.camera_offset is None else [now, now + self.camera_offset]
+        return any(abs(created - at) <= TOKEN_WINDOW for at in clocks)
+
+    def check_token(self, token) -> bool:
+        """A WS-Security UsernameToken against the account: PasswordDigest, Base64(SHA-1(nonce +
+        created + password)), fresh (TOKEN_WINDOW) and never seen before; or PasswordText, which
+        has nothing to replay-check: it is the password itself."""
+        user, password = self.account
+        username, given = token_field(token, "Username"), token_field(token, "Password")
+        if username is None or given is None or not safe_equal((username.text or "").strip(), user):
+            return False
+        value = (given.text or "").strip()
+        if not given.get("Type", "").endswith(PASSWORD_DIGEST):
+            return safe_equal(value, password)
+        nonce_el, created_el = token_field(token, "Nonce"), token_field(token, "Created")
+        if nonce_el is None or created_el is None:
+            return False
         try:
-            given_user, _, given = base64.b64decode(rest.strip(), validate=True).decode("utf-8").partition(":")
+            nonce = base64.b64decode((nonce_el.text or "").strip(), validate=True)
         except (binascii.Error, ValueError):
             return False
-        return safe_equal(given_user, user) and safe_equal(given, password)
-    if scheme.lower() != "digest":
-        return False
-    p = parse_dict_header(rest)
-    algorithm = (p.get("algorithm") or "MD5").upper()
-    hash_ = DIGEST_HASHES.get(algorithm.removesuffix("-SESS"))
-    needed = ("username", "realm", "nonce", "uri", "response")
-    if hash_ is None or any(not p.get(k) for k in needed) or not safe_equal(p["username"], user):
-        return False
-    uri = urlsplit(p["uri"])
-    if unquote(uri.path) != path or uri.query != query:
-        return False
-
-    def h(text: str) -> str:
-        return hash_(text.encode("utf-8")).hexdigest()
-
-    ha1 = h(f"{user}:{p['realm']}:{password}")
-    qop = p.get("qop")
-    if algorithm.endswith("-SESS"):
-        if not p.get("cnonce"):
+        created = (created_el.text or "").strip()
+        when = created_time(created)
+        if when is None or not self.fresh(when):
             return False
-        ha1 = h(f"{ha1}:{p['nonce']}:{p['cnonce']}")
-    ha2 = h(f"{method}:{p['uri']}")
-    if qop == "auth":
-        if not p.get("nc") or not p.get("cnonce"):
+        digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + password.encode()).digest()).decode()
+        if not safe_equal(value, digest):
             return False
+        # Kept as long as a token could still pass the window, on either clock.
+        return self.tokens.first_use((nonce, created), 2 * TOKEN_WINDOW + abs(self.camera_offset or 0.0))
+
+    def nonce(self, realm: str) -> str:
+        """A Digest nonce of this proxy: its issue time (ms, on `clock`) and an HMAC of it and the realm."""
+        stamp = struct.pack(">Q", max(0, int(self.clock() * 1000)))
+        return base64.urlsafe_b64encode(stamp + self.mac(stamp, realm)).decode().rstrip("=")
+
+    def mac(self, stamp: bytes, realm: str) -> bytes:
+        return hmac.new(self.key, stamp + realm.encode("utf-8"), hashlib.sha256).digest()[:16]
+
+    def nonce_state(self, nonce: str, realm: str) -> str | None:
+        """ "fresh" or "stale" for a nonce this proxy issued for `realm`, None for any other."""
+        try:
+            raw = base64.urlsafe_b64decode(nonce + "=" * (-len(nonce) % 4))
+        except (binascii.Error, ValueError):
+            return None
+        if len(raw) != 24 or not hmac.compare_digest(raw[8:], self.mac(raw[:8], realm)):
+            return None
+        age = self.clock() - struct.unpack(">Q", raw[:8])[0] / 1000
+        return "fresh" if -60 <= age <= DIGEST_NONCE_LIFETIME else "stale"
+
+    def challenge(self, camera_header: str | None, stale: bool = False) -> str | None:
+        """What a client is challenged with when the camera challenged with `camera_header`.
+
+        A Digest challenge becomes the proxy's own (the camera's realm, the proxy's nonce): the
+        client's response is checked here, and the proxy signs in to the camera itself. A Basic
+        one is passed as it is: it carries no nonce. None when the camera asks for nothing.
+        """
+        if camera_header is None or "digest" not in camera_header.casefold():
+            return camera_header
+        match = REALM_RE.search(camera_header)
+        realm = match.group(1) if match else "onvif"
+        header = f'Digest realm="{realm}", qop="auth", algorithm=MD5, nonce="{self.nonce(realm)}"'
+        return header + ", stale=true" if stale else header
+
+    def check_http(self, header: str, method: str, path: str, query: str) -> str:
+        """An Authorization header against the account: Basic, or Digest (RFC 7616, MD5, qop=auth)
+        on a nonce of this proxy, for the uri requested, each (nonce, nc, cnonce) once."""
+        user, password = self.account
+        scheme, _, rest = header.partition(" ")
+        if scheme.lower() == "basic":
+            try:
+                given_user, _, given = base64.b64decode(rest.strip(), validate=True).decode("utf-8").partition(":")
+            except (binascii.Error, ValueError):
+                return "auth"
+            return "ok" if safe_equal(given_user, user) and safe_equal(given, password) else "auth"
+        if scheme.lower() != "digest":
+            return "auth"
+        p = parse_dict_header(rest)
+        needed = ("username", "realm", "nonce", "uri", "response", "nc", "cnonce")
+        if any(not p.get(k) for k in needed) or p.get("qop") != "auth" or not safe_equal(p["username"], user):
+            return "auth"
+        if (p.get("algorithm") or "MD5").upper() != "MD5":
+            return "auth"
+        uri = urlsplit(p["uri"])
+        if unquote(uri.path) != path or uri.query != query:
+            return "auth"
+        state = self.nonce_state(p["nonce"], p["realm"])
+        if state is None:
+            return "auth"
+
+        def h(text: str) -> str:
+            return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+        ha1 = h(f"{user}:{p['realm']}:{password}")
+        ha2 = h(f"{method}:{p['uri']}")
         want = h(f"{ha1}:{p['nonce']}:{p['nc']}:{p['cnonce']}:auth:{ha2}")
-    elif qop is None:
-        want = h(f"{ha1}:{p['nonce']}:{ha2}")
-    else:
-        return False
-    return safe_equal(p["response"].lower(), want)
+        if not safe_equal(p["response"].lower(), want):
+            return "auth"
+        if state == "stale":
+            return "stale"
+        # The nonce's HMAC binds it to the realm it was issued for. A response seen once is never
+        # accepted again, whatever the body it comes with (qop=auth does not cover the body).
+        key = (p["nonce"], p["nc"].lower(), p["cnonce"])
+        return "ok" if self.digests.first_use(key, DIGEST_NONCE_LIFETIME + 60) else "stale"
 
 
-def authenticate(call: "Call", actions: list[str], account: tuple[str, str] | None) -> str:
-    """ "ok" when the call may be relayed, "no-auth" when it carries no credentials, "auth" when they
-    are wrong or ambiguous.
+# A path the proxy relays: plain ASCII segments, nothing a camera could decode (no %), no query or
+# fragment marker, no space or control character.
+SAFE_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._~-]*)+", re.ASCII)
+# A raw query the proxy relays: printable ASCII with no fragment marker.
+SAFE_QUERY_RE = re.compile(rb"[\x21\x22\x24-\x7e]*")
+# Paths learned from the camera's answers, at most (the oldest is forgotten first).
+LEARNED_PATHS_MAX = 64
 
-    A PRE_AUTH call is open when it is the Body's one operation and every action header and
-    WS-Addressing Action names a PRE_AUTH call too: a camera may dispatch on either. A
-    UsernameToken, when there is one, decides; otherwise the Authorization header does.
-    """
-    if account is None:
-        return "ok"
-    root = parse(call.body, REQUEST_PARSER) if call.body else None
-    names = [split_action(a)[1] for a in actions]
-    if root is not None:
-        names += [split_action(wsa_action(el))[1] for el in root.iter("{*}Action")]
-    if len(call.ops) == 1 and not call.ptz and all(n in PRE_AUTH for n in [*call.ops, *names]):
-        return "ok"
-    tokens = username_tokens(root) if root is not None else []
-    if tokens is None:
-        return "auth"
-    if tokens:
-        return "ok" if check_token(tokens[0], account) else "auth"
-    header = request.headers.get("Authorization")
-    if header is None:
-        return "no-auth"
-    query = request.query_string.decode("latin-1")
-    return "ok" if check_http(header, request.method, request.path, query, account) else "auth"
+
+class PathGate:
+    """The paths the proxy relays: the ONVIF services' (/onvif/...) and those the camera itself
+    named in an answer, such as a PullPoint subscription's address (/event-0_2020 on a Tapo)."""
+
+    def __init__(self):
+        self.learned, self.lock = OrderedDict(), threading.Lock()
+
+    @staticmethod
+    def safe(path: str) -> bool:
+        if not SAFE_PATH_RE.fullmatch(path):
+            return False
+        return not any(segment in (".", "..") for segment in path.split("/"))
+
+    def learn(self, path: str) -> None:
+        if not self.safe(path) or path.startswith("/onvif/"):
+            return
+        with self.lock:
+            self.learned[path] = None
+            self.learned.move_to_end(path)
+            while len(self.learned) > LEARNED_PATHS_MAX:
+                self.learned.popitem(last=False)
+
+    def allows(self, path: str, query: bytes) -> bool:
+        if not self.safe(path) or not SAFE_QUERY_RE.fullmatch(query):
+            return False
+        if path.startswith("/onvif/") and len(path) > len("/onvif/"):
+            return True
+        with self.lock:
+            return path in self.learned
 
 
 class PtzHold:
@@ -737,8 +958,21 @@ class PtzHold:
 class Rewriter:
     """Rewrites every place an answer names the camera so that it names the copy."""
 
-    def __init__(self, camera_host, camera_port, copy_ip, copy_mac, hostname, streams, rtsp_port, snapshot_port, ports):
-        self.camera_port = camera_port
+    def __init__(
+        self,
+        camera_host,
+        camera_port,
+        copy_ip,
+        copy_mac,
+        hostname,
+        streams,
+        rtsp_port,
+        snapshot_port,
+        ports,
+        on_path=lambda path: None,
+    ):
+        # on_path is told the path of every http(s) URL to the camera an answer names.
+        self.camera_port, self.on_path = camera_port, on_path
         self.copy_ip, self.copy_mac, self.hostname = copy_ip, copy_mac, hostname
         self.streams, self.main = streams, next(iter(streams.values()))
         self.rtsp_port, self.snapshot_port, self.http_ports = rtsp_port, snapshot_port, ports
@@ -795,6 +1029,7 @@ class Rewriter:
                 return f"rtsp://{self.copy_ip}:{self.rtsp_port}/{stream}"
             if op == "GetSnapshotUriResponse":
                 return f"http://{self.copy_ip}:{self.snapshot_port}/api/frame.jpeg?src={self.main}"
+            self.on_path(urlsplit(path).path)
             if scheme == "https":
                 # The copy serves no HTTPS: the same path over http, on the port the client used,
                 # which the proxy relays to the camera's ONVIF port.
@@ -1022,33 +1257,50 @@ def create_app(
     app = Flask("onvif_proxy")
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
     camera = camera.rstrip("/")
+    paths = PathGate()
     rewrite = Rewriter(
-        camera_host, camera_port, copy_ip, copy_mac, hostname, streams, rtsp_port, snapshot_port, list(http_ports)
+        camera_host,
+        camera_port,
+        copy_ip,
+        copy_mac,
+        hostname,
+        streams,
+        rtsp_port,
+        snapshot_port,
+        list(http_ports),
+        on_path=paths.learn,
     )
     ptz = PtzHold(ptz_hold, clock)
+    guard = Guard(account, clock, wall) if account is not None else None
 
-    def forward(body: bytes):
+    def forward(body: bytes, proven: bool):
+        """Relay the call. With an account, a client's Digest answers the proxy's nonce, not the
+        camera's: it is not relayed, and for a client that gave the account the proxy signs in to
+        the camera itself when the camera asks for HTTP Digest."""
         url = camera + request.path
         if request.query_string:
             url += "?" + request.query_string.decode("latin-1")
         headers = {k: v for k in REQUEST_HEADERS if (v := request.headers.get(k)) is not None}
+        if guard is not None and headers.get("Authorization", "").partition(" ")[0].lower() == "digest":
+            del headers["Authorization"]
         if body and "Content-Type" in headers:
             headers["Content-Type"] = relayed_content_type(headers["Content-Type"])
+        auth = HTTPDigestAuth(*account) if guard is not None and proven else None
         # requests sets Content-Length from the relayed body, not from the client's.
         # One plain request per call: no session, so no cookie, proxy setting or .netrc is kept or read.
         with requests.Session() as session:
             session.trust_env = False
             return session.request(
-                request.method, url, data=body, headers=headers, timeout=TIMEOUT, allow_redirects=False
+                request.method, url, data=body, headers=headers, timeout=TIMEOUT, allow_redirects=False, auth=auth
             )
 
     def challenge() -> str | None:
-        """The camera's own HTTP challenge, fetched with CHALLENGE_PROBE, or None."""
+        """The camera's own HTTP challenge, fetched with CHALLENGE_PROBE on CHALLENGE_PATH, or None."""
         try:
             with requests.Session() as session:
                 session.trust_env = False
                 answer = session.post(
-                    camera + request.path,
+                    camera + CHALLENGE_PATH,
                     data=CHALLENGE_PROBE,
                     headers={"Content-Type": "application/soap+xml; charset=utf-8"},
                     timeout=TIMEOUT,
@@ -1094,6 +1346,8 @@ def create_app(
             client_port = client_port_of(request.environ)
         except ValueError:
             return done(fault("Sender", "malformed Host header"), "refused:host")
+        if not paths.allows(request.path, request.query_string):
+            return done(fault("Sender", "not an ONVIF service path", status=404), "refused:path")
         try:
             data = request.get_data()
         except RequestEntityTooLarge:
@@ -1107,20 +1361,20 @@ def create_app(
         body = call.body
         seen = {"ops": call.ops, "on_ptz": call.on_ptz or call.ptz, "summary": call.summary}
         try:
-            verdict = authenticate(call, actions, account)
+            verdict, proven = guard.authenticate(call, actions) if guard is not None else ("ok", False)
         except Refused as refused:
             return done(fault("Sender", str(refused)), f"refused:{refused.code}", **seen)
         if verdict != "ok":
             # Checked before the PTZ arbitration: a call without the account never takes the hold.
             reply = not_authorized()
-            if verdict == "no-auth" and (header := challenge()):
+            if verdict in ("no-auth", "stale") and (header := guard.challenge(challenge(), verdict == "stale")):
                 reply.headers["WWW-Authenticate"] = header
-            return done(reply, f"refused:{verdict}", **seen)
+            return done(reply, f"refused:{'auth' if verdict == 'stale' else verdict}", **seen)
         decision = "relayed"
 
         try:
             if not call.ptz:
-                answer = forward(body)
+                answer = forward(body, proven)
             elif not ptz.lock.acquire(timeout=PTZ_WAIT):
                 reply = fault("Receiver", "PTZ is in use by another client; try again in a few seconds")
                 return done(reply, busy(client), **seen)
@@ -1130,7 +1384,7 @@ def create_app(
                         reply = fault("Receiver", "PTZ is in use by another client; try again in a few seconds")
                         return done(reply, busy(client), **seen)
                     held = ptz.holder == client and clock() < ptz.until
-                    answer = forward(body)
+                    answer = forward(body, proven)
                     if is_success(answer):
                         ptz.claim(client)
                         decision = "ptz-hold" if held else "ptz-claim"
@@ -1139,10 +1393,18 @@ def create_app(
         except requests.RequestException:
             return done(fault("Receiver", "camera unreachable"), "error:camera-unreachable", **seen)
 
+        if guard is not None and call.ops == ("GetSystemDateAndTime",) and answer.status_code == 200:
+            guard.learn_camera_clock(answer.content)
         out = Response(rewrite(answer.content, client_port), answer.status_code)
         for key in RESPONSE_HEADERS:
             if key in answer.headers:
                 out.headers[key] = answer.headers[key]
+        if guard is not None and "WWW-Authenticate" in out.headers:
+            # The camera's nonce is never handed out: a client answers the proxy's own.
+            if (header := guard.challenge(answer.headers["WWW-Authenticate"])) is None:
+                del out.headers["WWW-Authenticate"]
+            else:
+                out.headers["WWW-Authenticate"] = header
         return done(out, decision, status=answer.status_code, **seen)
 
     return app

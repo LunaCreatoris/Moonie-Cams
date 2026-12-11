@@ -112,6 +112,17 @@ def test_a_published_tag_is_never_pushed_again():
     assert "200) " in script and "404) " in script and "exit 2" in script
 
 
+def test_the_registry_check_keeps_its_token_off_the_command_line():
+    # A process's arguments are readable by every user of the runner (ps, /proc): the token and the
+    # bearer it buys reach curl through a config on stdin only.
+    script = (ROOT / ".github" / "scripts" / "ghcr-tag-absent.sh").read_text(encoding="utf-8")
+    curls = [line for line in script.splitlines() if "curl " in line and not line.lstrip().startswith("#")]
+    assert len(curls) == 2
+    for line in curls:
+        assert "-K -" in line
+        assert not re.search(r"GITHUB_TOKEN|\$\{?token|-u |--user|Authorization", line), line
+
+
 def test_the_gate_lints_the_workflows():
     ci = re.search(r"^ci: (.*)$", JUSTFILE, re.MULTILINE).group(1).split()
     assert "lint-workflows" in ci

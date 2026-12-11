@@ -13,6 +13,15 @@ What is deferred, and why. Each item says what it is and the reason it waits, wa
   GetSnapshotUri), as the identity patch already does for its own fields.
 - **Sentinel stop during a slow name resolution**: the sentinel can be killed before it reopens the copy. Use IP
   sources, or add a `stop_grace_period` or a resolver timeout.
+- **Pull the published images by digest, not by tag.** Deployments pull `ghcr.io/...:<version>`, a tag the
+  registry would let a new push move; only the release workflow refuses to push a version twice. Waits because
+  the digest is known only once the release has run: `app.py` would need a second, generated pin per image.
+- **A literal proxy password ends up in the container environment** (`docker inspect` shows it). A `${KEY}`
+  secret file is already the documented way and the literal form is discouraged; refusing it would break
+  existing configs, so it waits for a breaking release.
+- **go2rtc's own HTTP Digest does not track `nc`**: a captured response is replayable for the nonce's 10
+  minutes, with any body. The ONVIF proxy already accepts each response once; doing the same in the patch
+  needs a bounded cache like the WS-Security one.
 - **go2rtc's default WebRTC STUN servers are public** (Google, Cloudflare): pin or empty them if the `webrtc` output is
   used.
 
