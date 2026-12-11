@@ -20,8 +20,9 @@ order: 1
 - **Avec just** : les mêmes étapes, en recettes. Voir [Avec just](#render-and-start).
 
 Les deux lisent les mêmes fichiers (`.env`, `cameras.yaml`, `secrets/`) et génèrent le même dossier, `generated/`.
-Aucune image n'est publiée sur un registre : chaque image est construite à partir du dépôt, sur l'hôte Docker. La
-première construction de l'image go2rtc modifiée prend quelques minutes.
+Chaque image est publiée sur le registre de GitHub (`ghcr.io/lunacreatoris/moonie-cams-*`), et le fichier compose
+généré désigne celles de cette version : Docker Compose les récupère, et n'en construit une à partir du dépôt que s'il
+ne peut pas la récupérer (l'image go2rtc modifiée prend alors quelques minutes).
 
 ## Récupérer le dépôt {#get-the-repository}
 
@@ -111,7 +112,7 @@ Un mot de passe tapé en ligne de commande reste dans l'historique du terminal :
 docker compose -f tools/compose.yml run --rm render
 ```
 
-La première fois, cette commande construit la petite image d'outils, puis elle écrit dans `generated/` une
+La première fois, cette commande récupère la petite image d'outils, puis elle écrit dans `generated/` une
 configuration go2rtc par caméra et le fichier compose. Elle n'a besoin que de Docker, pas de Python, et tourne sur
 tout système qui a Docker. Une caméra qui ne peut pas fonctionner est refusée, nommément, avant que rien ne démarre.
 
@@ -122,11 +123,12 @@ ses anciens réglages, redémarrez-la.
 ## Lancer avec Docker Compose {#docker-compose}
 
 ```sh
-docker compose --env-file .env -f generated/compose.yml up -d --build --remove-orphans
+docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans
 ```
 
-Le premier lancement construit les images, puis chaque copie démarre ; la même commande les met à jour après un
-nouveau rendu. `--env-file .env` est nécessaire, car `.env` est à la racine et le fichier compose dans `generated/`.
+Le premier lancement récupère les images publiées, puis chaque copie démarre ; la même commande les met à jour après un
+nouveau rendu. Avec `--build`, les images sont construites à partir du dépôt. `--env-file .env` est nécessaire, car
+`.env` est à la racine et le fichier compose dans `generated/`.
 
 - `docker compose --env-file .env -f generated/compose.yml logs -f` suit les journaux de toutes les copies ;
   ajoutez `cam-entree` pour ceux d'une seule.
@@ -139,11 +141,11 @@ Portainer déploie la stack générée depuis son éditeur web. Les fichiers res
 désigne par leur chemin sur cet hôte.
 
 Sur l'hôte Docker, dans `/opt/moonie-cams`, écrivez `.env`, `cameras.yaml` et `secrets/` comme plus haut. Puis
-générez, en désignant les fichiers par leur chemin sur l'hôte, et construisez les images sur place :
+générez, en désignant les fichiers par leur chemin sur l'hôte, et récupérez les images sur place :
 
 ```sh
 docker compose -f tools/compose.yml run --rm render cameras.yaml generated --env=.env --host-dir=/opt/moonie-cams/generated
-docker compose --env-file .env -f generated/compose.yml build
+docker compose --env-file .env -f generated/compose.yml pull
 ```
 
 Les secrets sont alors cherchés dans `/opt/moonie-cams/secrets`, à côté de `generated/`.
@@ -158,19 +160,14 @@ Portainer peut signaler qu'un fichier de secret n'existe pas : son compose le ch
 lui-même. La copie le reçoit quand même depuis l'hôte. `just webeditor-check` prouve que cette voie fonctionne, avec
 un client compose qui n'a que le texte du fichier compose.
 
-Pour mettre à jour : générez et construisez à nouveau avec les deux commandes ci-dessus, puis dans Portainer ouvrez la stack, collez le
-nouveau `generated/compose.yml` dans son éditeur, et Update the stack. Les valeurs d'Environment variables doivent
-rester celles du `.env` lu par le rendu.
+Pour mettre à jour : après `git pull`, générez et récupérez à nouveau avec les deux commandes ci-dessus, puis dans
+Portainer ouvrez la stack, collez le nouveau `generated/compose.yml` dans son éditeur, et Update the stack. Les valeurs
+d'Environment variables doivent rester celles du `.env` lu par le rendu.
 
 Pourquoi pas une stack depuis un dépôt Git :
 
 - `generated/` est écrit par `app.py` à partir de votre `cameras.yaml`. Portainer ne sait pas lancer cette étape, et
   les deux restent hors du dépôt, puisqu'ils décrivent votre réseau.
-- Portainer indique que la construction d'images depuis une stack Git
-  [n'est pas entièrement prise en charge](https://docs.portainer.io/2.39-lts/faqs/troubleshooting/stacks-deployments-and-updates/can-i-build-an-image-while-deploying-a-stack-application-from-git),
-  et que depuis la version 2.29.2
-  [elle échoue](https://docs.portainer.io/faqs/known-issues/docker-compose-files-including-build-steps-fail) sur un
-  environnement joint par un agent.
 - Chaque copie monte son fichier de configuration, et l'édition Community ne monte pas de fichiers depuis le dépôt
   (les [chemins relatifs](https://docs.portainer.io/advanced/relative-paths) sont réservés à l'édition Business).
 
@@ -181,7 +178,7 @@ just render
 just up
 ```
 
-`just render` lance le [rendu](#render) ci-dessus. `just up` génère, construit les images la première fois, puis
+`just render` lance le [rendu](#render) ci-dessus. `just up` génère, récupère les images la première fois, puis
 lance ou met à jour chaque copie.
 
 - `just logs` suit les journaux de toutes les copies, `just logs cam-entree` ceux d'une seule.
@@ -190,6 +187,27 @@ lance ou met à jour chaque copie.
 En dehors de ce raccourci, just est l'outil des contributeurs : `just check` vérifie le code et un rendu de
 l'exemple, et `just ci` est la vérification que passe chaque modification avant d'être fusionnée.
 
+## Mettre à jour {#update}
+
+Lisez d'abord ci-dessous les notes de la nouvelle version. Puis, depuis le dossier du dépôt :
+
+```sh
+git pull
+docker compose -f tools/compose.yml run --rm render
+docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans
+```
+
+ou `git pull`, puis `just up`. Le rendu désigne les images de la nouvelle version, que Docker Compose récupère avant
+de recréer les copies. En stack Portainer, voir [En stack Portainer](#portainer).
+
+### Passer à la version 2.0 {#upgrade-2-0}
+
+Chaque sortie d'une copie demande désormais son compte : RTSP, ONVIF, MJPEG, HLS, WebRTC et l'image fixe. Avant de
+mettre à jour, créez `secrets/NOM_OUTPUT_PASSWORD` pour chaque caméra qui a une sortie, et donnez le compte à chaque
+client : voir [Mettre à jour une installation](onvif-clients.md#upgrade-output-auth). Un client qui ne sait pas du
+tout se connecter demande `output_auth: false` sur sa caméra, seulement sur un réseau où ne viennent que des hôtes de
+confiance.
+
 ## Les mêmes étapes, dans les deux cas {#commands}
 
 Les autres pages donnent la recette just ; voici la commande qu'elle remplace.
@@ -197,7 +215,7 @@ Les autres pages donnent la recette just ; voici la commande qu'elle remplace.
 | Avec just              | Sans just                                                                                      |
 |------------------------|------------------------------------------------------------------------------------------------|
 | `just render`          | `docker compose -f tools/compose.yml run --rm render`                                          |
-| `just up`              | le rendu, puis `docker compose --env-file .env -f generated/compose.yml up -d --build --remove-orphans` |
+| `just up`              | le rendu, puis `docker compose --env-file .env -f generated/compose.yml up -d --remove-orphans` |
 | `just logs cam-NOM`    | `docker compose --env-file .env -f generated/compose.yml logs -f --tail 100 cam-NOM`           |
 | `just down`            | `docker compose --env-file .env -f generated/compose.yml down`                                 |
 | `just health NOM`      | `docker cp health.py cams-NOM:/tmp/health.py`, puis `docker exec cams-NOM python3 /tmp/health.py 2` |
