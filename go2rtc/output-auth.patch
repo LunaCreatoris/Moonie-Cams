@@ -11,6 +11,8 @@ with WS-Security UsernameToken or HTTP Digest, could not add the camera. This pa
   (GetSystemDateAndTime, GetWsdlUrl, GetServices, GetServiceCapabilities, GetCapabilities,
   GetHostname, GetEndpointReference) stay open, as the spec asks. Anything else without valid
   credentials gets HTTP 401, a Digest and Basic challenge and a ter:NotAuthorized SOAP fault;
+- checks the account before it reads the operation, so an empty first POST (how a Digest
+  client asks for its challenge) gets the 401, not a 400;
 - keeps upstream's rule that loopback clients need no account unless api.local_auth is set.
 Without api.username nothing changes. Comes with its own tests
 (go test ./internal/api/ ./internal/onvif/ ./pkg/onvif/).
@@ -438,10 +440,10 @@ index 0000000..c5faff8
 +}
 diff --git a/internal/onvif/auth_test.go b/internal/onvif/auth_test.go
 new file mode 100644
-index 0000000..a9a48d1
+index 0000000..29baaf6
 --- /dev/null
 +++ b/internal/onvif/auth_test.go
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,90 @@
 +package onvif
 +
 +import (
@@ -520,14 +522,26 @@ index 0000000..a9a48d1
 +	withAccount(t)
 +	require.Equal(t, http.StatusOK, call(soap("GetProfiles", ""), "127.0.0.1:5000", nil).Code)
 +}
++
++// A Digest client (curl --digest among them) sends its first POST with an empty body and
++// waits for the challenge: it must get the 401, not a 400 for the missing body.
++func TestOnvifEmptyBodyIsChallenged(t *testing.T) {
++	withAccount(t)
++	w := call("", lanClient, nil)
++	require.Equal(t, http.StatusUnauthorized, w.Code)
++	require.True(t, strings.HasPrefix(w.Result().Header.Values("WWW-Authenticate")[0], "Digest "))
++	// With the account, an empty body is still malformed
++	w = call("", lanClient, func(r *http.Request) { r.SetBasicAuth("cams", "s3cret") })
++	require.Equal(t, http.StatusBadRequest, w.Code)
++}
 diff --git a/internal/onvif/onvif.go b/internal/onvif/onvif.go
-index 05656bf..9f579dd 100644
+index 05656bf..c9edb1a 100644
 --- a/internal/onvif/onvif.go
 +++ b/internal/onvif/onvif.go
-@@ -98,6 +98,18 @@ func onvifDeviceService(w http.ResponseWriter, r *http.Request) {
+@@ -91,6 +91,18 @@ func onvifDeviceService(w http.ResponseWriter, r *http.Request) {
+ 	}
  
- 	log.Trace().Msgf("[onvif] server request %s %s:\n%s", r.Method, r.RequestURI, b)
- 
+ 	operation := onvif.GetRequestAction(b)
 +	if ok, stale := authorized(r, b, operation); !ok {
 +		// The challenge serves clients that authenticate over HTTP; WS-Security clients
 +		// read the fault.
@@ -540,9 +554,9 @@ index 05656bf..9f579dd 100644
 +		return
 +	}
 +
- 	switch operation {
- 	case onvif.ServiceGetServiceCapabilities, // important for Hass
- 		onvif.DeviceGetNetworkInterfaces, // important for Hass
+ 	if operation == "" {
+ 		http.Error(w, "malformed request body", http.StatusBadRequest)
+ 		return
 @@ -264,3 +276,22 @@ func apiOnvif(w http.ResponseWriter, r *http.Request) {
  
  	api.ResponseSources(w, items)
