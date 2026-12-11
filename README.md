@@ -693,7 +693,7 @@ checks the full commit, applies every `go2rtc/*.patch` in sorted order (a patch 
 fails the build; a new patch is just a new file there), runs the patched packages' Go tests (a
 failing test fails the build), builds it with the pinned official Go image, and copies the
 binary into the pinned upstream go2rtc image (ffmpeg and the rest unchanged). `app.py render` copies
-`go2rtc/` next to the compose file, which builds it as `moonie-cams-go2rtc:1.9.15-p6`. The licence
+`go2rtc/` next to the compose file, which builds it as `moonie-cams-go2rtc:1.9.15-p7`. The licence
 and what the patch changes are in `go2rtc/NOTICE`.
 
 `just go2rtc` builds the image (`just go2rtc linux/amd64` for an x86_64 host); `just onvif-check`

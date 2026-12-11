@@ -19,6 +19,8 @@
 #    started through check-secrets.sh, with rtsp://check:${CHECK_SOURCE_PASSWORD_URL}@<own IP>/cam
 #    (go2rtc skips the RTSP account on loopback, hence the container's own IP). A wrong password
 #    gets no frame.
+# 7. output-auth.patch: with the api account set, no output answers a LAN client without it, the
+#    ONVIF PRE_AUTH calls stay open, and Basic, Digest and WS-Security all carry the account.
 set -eu
 
 secrets=$(mktemp -d)
@@ -177,3 +179,109 @@ echo "ok   password with @ ^ : / and UTF-8 reaches the camera through \${CHECK_S
 got=$(frame wrong)
 if jpeg "$got"; then echo "FAIL the camera accepted a wrong password: frame -> $got" >&2; exit 1; fi
 echo "ok   a wrong password gets no frame: frame -> $got"
+
+# 7. output-auth.patch: a copy with the api account answers no output to a LAN client without
+#    it (MJPEG, HLS, the snapshot, ONVIF), keeps the ONVIF PRE_AUTH calls open, and takes the
+#    account as HTTP Basic, HTTP Digest (curl --digest) or a WS-Security UsernameToken digest
+#    (built here by python3, as ONVIF clients build it). Loopback stays open, as upstream.
+printf 'out-pass' > "$secrets/CHECK_OUTPUT_PASSWORD"
+cat > "$work/auth.yaml" <<'YAML'
+streams:
+  cam: ["rtsp://127.0.0.1:8554/cam"]
+api:
+  listen: ":1987"
+  username: check
+  password: "${CHECK_OUTPUT_PASSWORD}"
+  allow_paths: ["/onvif/", "/api/frame.jpeg", "/api/stream.mjpeg", "/api/stream.m3u8"]
+rtsp: {listen: ""}
+webrtc: {listen: ""}
+srtp: {listen: ""}
+log: {format: text, level: error}
+YAML
+CREDENTIALS_DIRECTORY=$secrets sh /usr/local/bin/check-secrets.sh go2rtc -config "$work/auth.yaml" &
+lan="http://$ip:1987"
+i=0
+until [ "$(curl -s -o /dev/null -w '%{http_code}' "$lan/api/frame.jpeg?src=cam")" = 401 ]; do
+    i=$((i + 1))
+    [ $i -lt 30 ] || { echo "FAIL the authenticated copy never answered" >&2; exit 1; }
+    sleep 1
+done
+
+# status CURL-ARGS...: the HTTP status of one request to the authenticated copy
+status() { curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$@" || true; }
+want() {
+    label=$1 expected=$2
+    shift 2
+    got=$(status "$@")
+    [ "$got" = "$expected" ] || { echo "FAIL $label: answered $got, want $expected" >&2; exit 1; }
+    echo "ok   $label: $got"
+}
+for path in "/api/frame.jpeg?src=cam" "/api/stream.mjpeg?src=cam" "/api/stream.m3u8?src=cam"; do
+    want "no account on $path" 401 "$lan$path"
+done
+challenges=$(curl -sS -o /dev/null -D - "$lan/api/frame.jpeg?src=cam" | grep -i '^www-authenticate:' | tr -d '\r')
+case $challenges in
+    *"Digest realm=\"go2rtc\""*"Basic realm=\"go2rtc\""*) echo "ok   challenge: Digest, then Basic" ;;
+    *) echo "FAIL challenge headers: $challenges" >&2; exit 1 ;;
+esac
+want "wrong password (Basic)" 401 -u check:wrong "$lan/api/frame.jpeg?src=cam"
+want "wrong password (Digest)" 401 --digest -u check:wrong "$lan/api/frame.jpeg?src=cam"
+snap() { curl -sS -o /dev/null -w '%{http_code} %{size_download}' --max-time 20 "$@" "$lan/api/frame.jpeg?src=cam" || true; }
+got="" i=0
+while [ $i -lt 30 ]; do
+    got=$(snap -u check:out-pass)
+    jpeg "$got" && break
+    i=$((i + 1))
+    sleep 1
+done
+jpeg "$got" || { echo "FAIL Basic with the account got no frame: '$got'" >&2; exit 1; }
+echo "ok   Basic with the account gets the snapshot: $got bytes"
+got=$(snap --digest -u check:out-pass)
+jpeg "$got" || { echo "FAIL Digest with the account got no frame: '$got'" >&2; exit 1; }
+echo "ok   Digest with the account gets the snapshot: $got bytes"
+want "loopback needs no account" 200 "http://127.0.0.1:1987/api/frame.jpeg?src=cam"
+
+# onvif OPERATION NAMESPACE HEADER [CURL-ARGS...]: "STATUS" of one SOAP call, body in $work/onvif.out
+onvif() {
+    op=$1 ns=$2 header=$3
+    shift 3
+    curl -sS -o "$work/onvif.out" -w '%{http_code}' --max-time 20 -X POST -H 'Content-Type: application/soap+xml' \
+        --data "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Header>$header</s:Header><s:Body><x:$op xmlns:x=\"$ns\"/></s:Body></s:Envelope>" \
+        "$@" "$lan/onvif/device_service" || true
+}
+media=http://www.onvif.org/ver10/media/wsdl
+dev=http://www.onvif.org/ver10/device/wsdl
+got=$(onvif GetProfiles $media "")
+[ "$got" = 401 ] && grep -q 'ter:NotAuthorized' "$work/onvif.out" || { echo "FAIL ONVIF GetProfiles without an account: $got" >&2; exit 1; }
+echo "ok   ONVIF GetProfiles without an account: $got NotAuthorized"
+for op in GetSystemDateAndTime GetCapabilities GetServices; do
+    got=$(onvif $op $dev "")
+    [ "$got" = 200 ] || { echo "FAIL ONVIF $op (PRE_AUTH) without an account: $got" >&2; exit 1; }
+    echo "ok   ONVIF $op is open (PRE_AUTH): $got"
+done
+# A WS-Security UsernameToken digest, built as python-onvif-zeep builds it
+token() {
+    python3 - "$1" <<'PY'
+import base64, datetime, hashlib, os, sys
+nonce = os.urandom(16)
+created = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + sys.argv[1].encode()).digest()).decode()
+wsse = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
+profile = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0"
+print(
+    f'<wsse:Security xmlns:wsse="{wsse}"><wsse:UsernameToken><wsse:Username>check</wsse:Username>'
+    f'<wsse:Password Type="{profile}#PasswordDigest">{digest}</wsse:Password>'
+    f'<wsse:Nonce>{base64.b64encode(nonce).decode()}</wsse:Nonce><wsse:Created>{created}</wsse:Created>'
+    "</wsse:UsernameToken></wsse:Security>"
+)
+PY
+}
+got=$(onvif GetProfiles $media "$(token out-pass)")
+[ "$got" = 200 ] && grep -q 'GetProfilesResponse' "$work/onvif.out" || { echo "FAIL ONVIF GetProfiles with a WS-Security digest: $got" >&2; exit 1; }
+echo "ok   ONVIF GetProfiles with a WS-Security digest: $got"
+got=$(onvif GetProfiles $media "$(token wrong)")
+[ "$got" = 401 ] || { echo "FAIL ONVIF GetProfiles with a wrong WS-Security digest: $got" >&2; exit 1; }
+echo "ok   ONVIF GetProfiles with a wrong WS-Security digest: $got"
+got=$(onvif GetStreamUri $media "" --digest -u check:out-pass)
+[ "$got" = 200 ] && grep -q 'GetStreamUriResponse' "$work/onvif.out" || { echo "FAIL ONVIF GetStreamUri with HTTP Digest: $got" >&2; exit 1; }
+echo "ok   ONVIF GetStreamUri with HTTP Digest: $got"

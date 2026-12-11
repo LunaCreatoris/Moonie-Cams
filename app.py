@@ -28,7 +28,7 @@ import yaml
 
 # go2rtc built from source by go2rtc/Dockerfile (upstream 1.9.15 plus every go2rtc/*.patch, on
 # the pinned upstream image). Bump the -pN suffix whenever the Dockerfile or a patch changes.
-GO2RTC_IMAGE = "moonie-cams-go2rtc:1.9.15-p6"
+GO2RTC_IMAGE = "moonie-cams-go2rtc:1.9.15-p7"
 GO2RTC_DIR = Path(__file__).resolve().parent / "go2rtc"
 # The ONVIF proxy of mode proxy, built by proxy/Dockerfile. Bump the tag whenever proxy/ changes.
 PROXY_IMAGE = "moonie-cams-onvif-proxy:8"

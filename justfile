@@ -5,7 +5,7 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
 tools := "moonie-cams-tools"
 # Keep in step with GO2RTC_IMAGE in app.py (a test checks it)
-go2rtc_image := "moonie-cams-go2rtc:1.9.15-p6"
+go2rtc_image := "moonie-cams-go2rtc:1.9.15-p7"
 run := "docker run --rm -v " + quote(justfile_directory()) + ":/work -w /work " + tools
 compose := "docker compose --env-file .env -f generated/compose.yml"
 netns := "docker compose -f " + quote(justfile_directory() / "tests" / "netns" / "compose.yml")

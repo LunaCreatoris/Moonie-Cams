@@ -4,7 +4,9 @@
 # adds a read-only /api/health (used by app.py's copy mode), and no-api-source.patch stops API
 # queries from creating, re-pointing or pushing into a stream, and onvif-vendor-identity.patch
 # makes its ONVIF server announce the ONVIF_NAME, ONVIF_MANUFACTURER, ONVIF_MODEL and
-# ONVIF_LOCATION values instead of go2rtc's own. The runtime is the official image, with the
+# ONVIF_LOCATION values instead of go2rtc's own, and output-auth.patch makes the API take its
+# account as HTTP Basic or Digest and the ONVIF server as WS-Security or HTTP auth (PRE_AUTH
+# calls open). The runtime is the official image, with the
 # binary replaced and check-secrets.sh run before go2rtc starts (secrets URL-encoded for URLs).
 
 # Go version required by go2rtc's go.mod (go 1.26.0). The builder runs on the build host's
@@ -28,7 +30,7 @@ RUN set -e; ls /patches/*.patch > /dev/null; \
 # upstream's and already fail on plain v1.9.15 (New refuses their sources, as no rtsp handler
 # is registered in the test), and TestRecursion relies on GetOrPatch creating a stream, which
 # no-api-source.patch removes on purpose; they are skipped by exact name.
-RUN go test -count=1 -skip '^(TestRecursion|TestTempate)$' ./internal/streams/ ./pkg/h264/ ./pkg/onvif/ ./internal/mjpeg/ ./internal/webrtc/ ./internal/onvif/
+RUN go test -count=1 -skip '^(TestRecursion|TestTempate)$' ./internal/streams/ ./pkg/h264/ ./pkg/onvif/ ./internal/mjpeg/ ./internal/webrtc/ ./internal/onvif/ ./internal/api/
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w" -o /out/go2rtc .
 
 # Pinned by tag and digest (multi-platform index, MIT, ships ffmpeg): the official runtime image.
