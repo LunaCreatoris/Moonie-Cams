@@ -38,6 +38,9 @@ services:
       RTSP_PORT: "554"
       SNAPSHOT_PORT: "1984"
       HTTP_PORTS: "80 2020"
+      # The camera account the proxy checks every call against (a test value, not a secret)
+      ONVIF_USER: cams
+      ONVIF_PASSWORD: netns-check
 
   probe:
     <<: *python
