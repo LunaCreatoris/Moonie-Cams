@@ -42,7 +42,7 @@ lint-workflows:
 
 # Check the guide's changelog pages: every language agrees, versions descend, every vX.Y.Z tag (read on the host, git checked first) has its section
 changelog-check: tools
-    git --version
+    git --version >/dev/null 2>&1 || { echo "changelog-check: git is required to read the release tags" >&2; exit 2; }
     docker run --rm -v {{quote(justfile_directory())}}:/work -w /work -e CHANGELOG_TAGS="$(git tag --list)" {{tools}} python tools/changelog_check.py
 
 # The merge gate, the same on a workstation and on GitHub Actions: the workflows, the changelog, lint, every test, then render and validate the example
