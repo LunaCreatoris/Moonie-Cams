@@ -1,9 +1,12 @@
 """The published image and the GitHub Actions workflows: one image, built from the root, tagged with the release;
 every action is pinned by its full commit, least privilege, GITHUB_TOKEN only."""
 
+import fnmatch
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 import app
@@ -22,10 +25,67 @@ def triggers(workflow: dict) -> dict:
     return workflow[True]
 
 
+def ignored_patterns(root: Path) -> list[str]:
+    """The plain patterns of the root .gitignore, without negations, comments or trailing slashes."""
+    gitignore = root / ".gitignore"
+    if not gitignore.is_file():
+        return []
+    lines = (line.strip() for line in gitignore.read_text(encoding="utf-8").splitlines())
+    return [line.rstrip("/") for line in lines if line and not line.startswith(("#", "!"))]
+
+
+def repository_files(root: Path, name: str) -> list[str]:
+    """The files called `name` that git tracks or would track (not ignored), as sorted POSIX paths.
+
+    Generated output (`just copy-check`, renders) is git-ignored and never counts. When git cannot read the
+    checkout (a worktree mounted alone in the test container), walk the tree and skip every path the root
+    .gitignore ignores instead.
+    """
+    # safe.directory: the tool container's user does not own the mounted checkout
+    result = subprocess.run(
+        ["git", "-c", "safe.directory=*", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode == 0:
+        names = (entry for entry in result.stdout.decode().split("\0") if entry)
+        return sorted({entry for entry in names if Path(entry).name == name and (root / entry).is_file()})
+    patterns = [*ignored_patterns(root), ".git"]
+    found = []
+    for path in root.rglob(name):
+        parts = path.relative_to(root).parts
+        if any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in patterns):
+            continue
+        found.append(path.relative_to(root).as_posix())
+    return sorted(found)
+
+
+def write_tree_with_ignored_output(root: Path) -> None:
+    (root / ".gitignore").write_text("# Render output\n.copy-check/\ngenerated/\n*.tmp\n!keep.tmp\n", encoding="utf-8")
+    for relative in ("Dockerfile", ".copy-check/out/go2rtc/Dockerfile", "generated/Dockerfile", "a.tmp/Dockerfile"):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text("FROM scratch\n", encoding="utf-8")
+
+
+def test_repository_files_skip_ignored_output_without_git(tmp_path):
+    write_tree_with_ignored_output(tmp_path)
+    # tmp_path is no git checkout: the .gitignore walk answers
+    assert repository_files(tmp_path, "Dockerfile") == ["Dockerfile"]
+
+
+def test_repository_files_skip_ignored_output_with_git(tmp_path):
+    write_tree_with_ignored_output(tmp_path)
+    try:
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        pytest.skip(f"git is not available here: {error}")
+    assert repository_files(tmp_path, "Dockerfile") == ["Dockerfile"]
+
+
 def test_one_image_is_published_from_the_root():
-    # One Dockerfile in the repository, at the root, and one image
-    dockerfiles = [path for path in ROOT.rglob("Dockerfile") if ".worktrees" not in path.parts]
-    assert [path.relative_to(ROOT).as_posix() for path in dockerfiles] == ["Dockerfile"]
+    # One Dockerfile in the repository, at the root, and one image; git-ignored output does not count
+    assert repository_files(ROOT, "Dockerfile") == ["Dockerfile"]
     assert app.PUBLISHED_IMAGES == {app.IMAGE: "."}
     assert app.IMAGE == f"{app.REGISTRY}/moonie-cams:{app.VERSION}"
 
