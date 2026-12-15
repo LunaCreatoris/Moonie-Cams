@@ -40,8 +40,12 @@ lint-workflows:
     docker run --rm -v {{quote(justfile_directory())}}:/repo:ro -w /repo {{actionlint_image}}
     docker run --rm -v {{quote(justfile_directory())}}:/repo:ro -w /repo --entrypoint sh {{actionlint_image}} -c "shellcheck .github/scripts/*.sh"
 
-# The merge gate, the same on a workstation and on GitHub Actions: the workflows, lint, every test, then render and validate the example
-ci: lint-workflows check
+# Check the guide's changelog pages: fr and en agree, versions descend, every vX.Y.Z tag (read on the host) has its section
+changelog-check: tools
+    docker run --rm -v {{quote(justfile_directory())}}:/work -w /work -e CHANGELOG_TAGS="$(git tag --list)" {{tools}} python tools/changelog_check.py
+
+# The merge gate, the same on a workstation and on GitHub Actions: the workflows, the changelog, lint, every test, then render and validate the example
+ci: lint-workflows changelog-check check
 
 # Print, as JSON, the image a release publishes (app.py's PUBLISHED_IMAGES): what the release workflow builds
 images: tools

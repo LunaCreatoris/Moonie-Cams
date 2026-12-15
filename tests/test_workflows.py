@@ -133,3 +133,14 @@ def test_the_guide_states_this_version():
     for lang in ("fr", "en"):
         text = (ROOT / "wiki" / "guide" / lang / "index.md").read_text(encoding="utf-8")
         assert f"\nstatus: Version {app.VERSION}\n" in text, lang
+
+
+def test_the_gate_checks_the_changelog_with_every_tag():
+    ci = re.search(r"^ci: (.*)$", JUSTFILE, re.MULTILINE).group(1).split()
+    assert "changelog-check" in ci
+    assert re.search(
+        r'^    .*-e CHANGELOG_TAGS="\$\(git tag --list\)" .*python tools/changelog_check\.py$', JUSTFILE, re.MULTILINE
+    )
+    # A shallow checkout has no tag: the check would fail on every dated section
+    checkout = next(step for step in load("ci.yml")["jobs"]["ci"]["steps"] if "checkout" in step.get("uses", ""))
+    assert checkout["with"]["fetch-depth"] == 0
