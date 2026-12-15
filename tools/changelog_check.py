@@ -2,12 +2,16 @@
 
 Rules:
 
-- Each page opens with its front matter (title, description, order), has no h1 and no raw HTML, and every `##` or
-  `###` heading carries an explicit anchor, unique in the page.
-- The French and English pages have the same sections and the same anchors.
+- The languages are the folders of wiki/guide that hold an index.md; each one needs its changelog.md, and only
+  languages with known titles (TITLES) are accepted.
+- Each page opens with its front matter (one-line `key: value` entries, title, description and order only, the title
+  fixed per language), has no h1 and no raw HTML, and every `##` or `###` heading carries an explicit anchor, unique
+  in the page.
+- Every language has the same outline: the same sections (anchor and date), the same groups in each.
 - An optional `## Unreleased {#unreleased}` comes first, then `## X.Y.Z - YYYY-MM-DD {#vX-Y-Z}` sections, strictly
   descending by version, dates never increasing (two versions may share a date).
-- Inside a section, the only groups are Breaking, New and Fixed, anchored `<section>-breaking`, `-new`, `-fixed`.
+- Each section has at least one group, and the only groups are Breaking, New and Fixed, in that order, at most once
+  each, anchored `<section>-breaking`, `-new`, `-fixed`.
 - Every `vX.Y.Z` git tag has its section, and every dated section from the oldest tag on has its tag (older
   versions, released before the tags were kept, are exempt).
 - With no tag, the pages hold only Unreleased and the index pages say `status: Unreleased`; otherwise they say
@@ -28,14 +32,28 @@ from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LANGUAGES = ("fr", "en")
 FRONT_MATTER_KEYS = ("title", "description", "order")
-# Heading text of each group and of the Unreleased section, per language; the anchors are the same everywhere
-GROUPS = {
-    "en": {"breaking": "Breaking", "new": "New", "fixed": "Fixed"},
-    "fr": {"breaking": "Changements incompatibles", "new": "Nouveautés", "fixed": "Corrections"},
+# Group kinds, in the order they must appear inside a section
+GROUP_ORDER = ("breaking", "new", "fixed")
+
+
+@dataclass(frozen=True)
+class Titles:
+    """The fixed text of one language: page title, Unreleased section and groups (anchors are the same everywhere)."""
+
+    page: str
+    unreleased: str
+    groups: dict[str, str]
+
+
+TITLES = {
+    "en": Titles("Changelog", "Unreleased", {"breaking": "Breaking", "new": "New", "fixed": "Fixed"}),
+    "fr": Titles(
+        "Journal des versions",
+        "Pas encore publié",
+        {"breaking": "Changements incompatibles", "new": "Nouveautés", "fixed": "Corrections"},
+    ),
 }
-UNRELEASED = {"en": "Unreleased", "fr": "Pas encore publié"}
 TAGS_ENV = "CHANGELOG_TAGS"
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 HEADING = re.compile(r"^(#+)\s+(.*?)\s*$")
@@ -112,17 +130,20 @@ def read_index_status(path: Path) -> str | None:
     return None if front is None else front.get("status")
 
 
-def front_matter(text: str) -> dict[str, str] | None:
+def front_matter(text: str, errors: list[str] | None = None, name: str = "") -> dict[str, str] | None:
+    """The front matter's entries, or None when the page does not open with one; malformed lines go to errors."""
     lines = text.splitlines()
     if not lines or lines[0] != "---":
         return None
     values = {}
-    for line in lines[1:]:
+    for number, line in enumerate(lines[1:], 2):
         if line == "---":
             return values
         key, sep, value = line.partition(":")
-        if sep:
-            values[key.strip()] = value.strip()
+        if sep and key and key == key.strip():
+            values[key] = value.strip()
+        elif errors is not None:
+            errors.append(f"{name}:{number}: front matter line {line!r} is not a one-line key: value entry")
     return None
 
 
@@ -141,19 +162,24 @@ def body_lines(text: str):
         yield number, line, fenced
 
 
-def parse_page(text: str, lang: str, name: str, errors: list[str]) -> Page:
+def parse_page(text: str, titles: Titles, name: str, errors: list[str]) -> Page:
     """Read one changelog page; every rule broken inside the page goes to errors."""
     sections: list[Section] = []
     anchors: list[str] = []
-    front = front_matter(text)
+    front = front_matter(text, errors, name)
     if front is None:
-        errors.append(f"{name}: no front matter (--- title, description, order ---)")
+        errors.append(f"{name}: no front matter (--- title, description, order ---) on the first line")
     else:
         for key in FRONT_MATTER_KEYS:
             if not front.get(key):
                 errors.append(f"{name}: front matter lacks {key}")
-    groups = GROUPS.get(lang, GROUPS["en"])
-    unreleased = UNRELEASED.get(lang, UNRELEASED["en"])
+        for key in front:
+            if key not in FRONT_MATTER_KEYS:
+                errors.append(f"{name}: front matter has an unknown key {key!r} (only {', '.join(FRONT_MATTER_KEYS)})")
+        if front.get("title") and front["title"] != titles.page:
+            errors.append(f"{name}: the page must be titled {titles.page!r}, not {front['title']!r}")
+    groups = titles.groups
+    unreleased = titles.unreleased
     for number, line, code in body_lines(text):
         where = f"{name}:{number}"
         if code:
@@ -193,7 +219,15 @@ def parse_page(text: str, lang: str, name: str, errors: list[str]) -> Page:
         elif kind in section.groups:
             errors.append(f"{where}: group {groups[kind]!r} twice in #{section.anchor}")
         else:
+            if section.groups and GROUP_ORDER.index(kind) < GROUP_ORDER.index(section.groups[-1]):
+                errors.append(
+                    f"{where}: group #{anchor} comes after #{section.anchor}-{section.groups[-1]}:"
+                    " the groups go breaking, new, fixed"
+                )
             section.groups.append(kind)
+    for section in sections:
+        if not section.groups:
+            errors.append(f"{name}: section #{section.anchor} has no group (breaking, new or fixed)")
     return Page(sections, anchors)
 
 
@@ -238,35 +272,58 @@ def check_order(page: Page, name: str, errors: list[str]) -> None:
         previous = section
 
 
+def languages(guide: Path) -> list[str]:
+    """The guide's languages: every folder that holds an index.md, sorted."""
+    if not guide.is_dir():
+        return []
+    return sorted(folder.name for folder in guide.iterdir() if (folder / "index.md").is_file())
+
+
+def check_outline(reference: str, ref_page: Page, lang: str, page: Page, errors: list[str]) -> None:
+    """lang's page has the same anchors, in the same order, and the same section dates as the reference page."""
+    if page.anchors != ref_page.anchors:
+        missing = sorted(set(ref_page.anchors) - set(page.anchors))
+        extra = sorted(set(page.anchors) - set(ref_page.anchors))
+        errors.append(
+            f"{lang} and {reference} changelogs differ: missing in {lang} {missing}, extra in {lang} {extra}"
+            + ("" if missing or extra else ", same anchors in another order")
+        )
+    ref_dates = {section.anchor: section.released for section in ref_page.sections}
+    for section in page.sections:
+        if section.anchor in ref_dates and section.released != ref_dates[section.anchor]:
+            errors.append(
+                f"{lang} and {reference} changelogs differ: #{section.anchor} is dated {section.released} in {lang},"
+                f" {ref_dates[section.anchor]} in {reference}"
+            )
+
+
 def check(root: Path, tags: list[Version]) -> list[str]:
     """Every rule broken by the guide under root, given the checkout's tags; empty when all is well."""
     errors: list[str] = []
     guide = root / "wiki" / "guide"
+    langs = languages(guide)
+    if not langs:
+        errors.append(f"{guide.relative_to(root).as_posix()}: no language folder (a folder with an index.md)")
     pages: dict[str, Page] = {}
-    for lang in LANGUAGES:
+    for lang in langs:
         path = guide / lang / "changelog.md"
         name = path.relative_to(root).as_posix()
         if not path.is_file():
             errors.append(f"{name}: missing")
             continue
-        page = parse_page(path.read_text(encoding="utf-8"), lang, name, errors)
+        if lang not in TITLES:
+            errors.append(f"{name}: no titles known for {lang} (known: {', '.join(sorted(TITLES))})")
+            continue
+        page = parse_page(path.read_text(encoding="utf-8"), TITLES[lang], name, errors)
         check_order(page, name, errors)
         pages[lang] = page
-    if len(pages) == len(LANGUAGES):
-        reference, *others = LANGUAGES
+    if pages:
+        reference, *others = pages
         for lang in others:
-            if pages[lang].anchors != pages[reference].anchors:
-                missing = sorted(set(pages[reference].anchors) - set(pages[lang].anchors))
-                extra = sorted(set(pages[lang].anchors) - set(pages[reference].anchors))
-                errors.append(
-                    f"{lang} and {reference} changelogs differ: missing in {lang} {missing}, extra in {lang} {extra}"
-                    + ("" if missing or extra else ", same anchors in another order")
-                )
-    page = pages.get(LANGUAGES[0]) or next(iter(pages.values()), None)
-    if page is not None:
-        check_tags(page, tags, errors)
+            check_outline(reference, pages[reference], lang, pages[lang], errors)
+        check_tags(pages[reference], tags, errors)
     expected = f"Version {version_text(tags[-1])}" if tags else "Unreleased"
-    for lang in LANGUAGES:
+    for lang in langs:
         index = guide / lang / "index.md"
         status = read_index_status(index) if index.is_file() else None
         if status != expected:
@@ -280,8 +337,8 @@ def check_tags(page: Page, tags: list[Version], errors: list[str]) -> None:
         if dated:
             errors.append(
                 f"the changelog has dated sections ({', '.join(map(version_text, dated))}) but git shows no vX.Y.Z"
-                " tag: fetch the tags (git fetch --tags, or a full clone), or keep only Unreleased before the first"
-                " release"
+                " tag: fetch the tags (fetch-depth: 0, git fetch --tags), or keep only Unreleased before the"
+                " first release"
             )
         return
     for tag in tags:
@@ -305,7 +362,7 @@ def main(argv: list[str]) -> int:
     if errors:
         return 1
     latest = f"v{version_text(tags[-1])}" if tags else "no tag yet"
-    print(f"changelog check: fr and en agree, every tag has its section ({latest})")
+    print(f"changelog check: every language agrees, every tag has its section ({latest})")
     return 0
 
 

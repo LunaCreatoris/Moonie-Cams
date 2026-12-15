@@ -202,6 +202,76 @@ def test_the_front_matter_is_required(tmp_path):
     assert_one_error(errors_for(tmp_path, en=no_front), "no front matter")
 
 
+def test_the_languages_must_have_the_same_dates(tmp_path):
+    fr = FR.replace("## 1.0.0 - 2026-11-23", "## 1.0.0 - 2026-11-22")
+    assert_one_error(errors_for(tmp_path, fr=fr), "fr", "#v1-0-0", "2026-11-22", "2026-11-23")
+
+
+def test_groups_must_come_in_order(tmp_path):
+    # Fixed before Breaking, in both languages so that the outlines still agree
+    pages = {}
+    for lang, text, breaking, fixed in (
+        ("en", EN, "### Breaking {#v2-1-0-breaking}", "### Fixed {#v2-1-0-fixed}"),
+        ("fr", FR, "### Changements incompatibles {#v2-1-0-breaking}", "### Corrections {#v2-1-0-fixed}"),
+    ):
+        pages[lang] = text.replace(breaking, "@@").replace(fixed, breaking).replace("@@", fixed)
+    assert_one_error(errors_for(tmp_path, **pages), "#v2-1-0-breaking", "breaking, new, fixed")
+
+
+def test_a_section_without_a_group_fails(tmp_path):
+    pages = both("### New {#v1-0-0-new}\n\n", "")
+    pages["fr"] = FR.replace("### Nouveautés {#v1-0-0-new}\n\n", "")
+    assert_one_error(errors_for(tmp_path, **pages), "#v1-0-0", "no group")
+
+
+def test_the_page_title_is_fixed_per_language(tmp_path):
+    fr = FR.replace("title: Journal des versions", "title: Changelog")
+    assert_one_error(errors_for(tmp_path, fr=fr), "fr/changelog.md", "'Journal des versions'")
+
+
+def test_the_front_matter_takes_known_keys_only(tmp_path):
+    assert_one_error(errors_for(tmp_path, **both("order: 8\n", "order: 8\nauthor: x\n")), "unknown key", "author")
+
+
+def test_the_front_matter_entries_are_one_line(tmp_path):
+    pages = both("description: What changed.\n", "description: What\n  changed.\n")
+    assert_one_error(errors_for(tmp_path, **pages), "not a one-line key: value")
+
+
+def test_the_front_matter_must_open_the_page(tmp_path):
+    assert_one_error(errors_for(tmp_path, en="\n" + EN), "en/changelog.md", "no front matter")
+
+
+def test_the_languages_are_discovered_from_their_index(tmp_path):
+    write_guide(tmp_path)
+    # A folder without index.md is no language: it is ignored
+    (tmp_path / "wiki" / "guide" / "assets").mkdir()
+    assert changelog_check.check(tmp_path, TAGS) == []
+    assert changelog_check.languages(tmp_path / "wiki" / "guide") == ["en", "fr"]
+
+
+def test_a_language_with_an_index_but_no_changelog_fails(tmp_path):
+    write_guide(tmp_path)
+    folder = tmp_path / "wiki" / "guide" / "it"
+    folder.mkdir()
+    (folder / "index.md").write_text(INDEX.format(status="Version 2.1.0"), encoding="utf-8")
+    assert_one_error(changelog_check.check(tmp_path, TAGS), "it/changelog.md", "missing")
+
+
+def test_a_language_without_known_titles_fails(tmp_path):
+    write_guide(tmp_path)
+    folder = tmp_path / "wiki" / "guide" / "de"
+    folder.mkdir()
+    (folder / "index.md").write_text(INDEX.format(status="Version 2.1.0"), encoding="utf-8")
+    (folder / "changelog.md").write_text(EN, encoding="utf-8")
+    assert_one_error(changelog_check.check(tmp_path, TAGS), "no titles known for de")
+
+
+def test_a_guide_without_any_language_fails(tmp_path):
+    (tmp_path / "wiki" / "guide").mkdir(parents=True)
+    assert_one_error(changelog_check.check(tmp_path, []), "no language folder")
+
+
 def test_every_tag_needs_its_section(tmp_path):
     assert_one_error(errors_for(tmp_path, tags=[*TAGS, (2, 2, 0)]), "tag v2.2.0 has no section")
 
@@ -240,7 +310,7 @@ def test_dated_sections_without_any_tag_fail_clearly(tmp_path):
     errors = errors_for(tmp_path, tags=[], status="Unreleased")
     assert errors == [
         "the changelog has dated sections (2.1.0, 2.0.0, 1.0.0) but git shows no vX.Y.Z tag: fetch the tags"
-        " (git fetch --tags, or a full clone), or keep only Unreleased before the first release"
+        " (fetch-depth: 0, git fetch --tags), or keep only Unreleased before the first release"
     ]
 
 
