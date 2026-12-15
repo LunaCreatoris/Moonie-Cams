@@ -195,6 +195,18 @@ def test_no_raw_html(tmp_path):
     assert_one_error(errors_for(tmp_path, **both("- First.", "- First.<br>")), "raw HTML")
 
 
+def test_a_less_than_sign_before_a_letter_at_the_end_of_a_line_is_raw_html(tmp_path):
+    # The rule is `<` followed by a letter or `/`, whatever comes after
+    assert_one_error(errors_for(tmp_path, **both("- First.", "- First a <b")), "raw HTML")
+    assert_one_error(errors_for(tmp_path, **both("- First.", "- First </")), "raw HTML")
+
+
+def test_a_less_than_sign_before_anything_else_is_not_html(tmp_path):
+    # `<!` is not followed by a letter or `/`, and inline code is never checked
+    page = "- First <!-- c --> a < b, 1<2, `<b>` in code."
+    assert errors_for(tmp_path, **both("- First.", page)) == []
+
+
 def test_the_front_matter_is_required(tmp_path):
     errors = errors_for(tmp_path, **both("order: 8\n", ""))
     assert_one_error(errors, "lacks order")
