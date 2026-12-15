@@ -50,6 +50,7 @@ Dans tous les modes, une copie s'éteint tant que sa caméra est hors ligne, et 
 - [Le miroir d'état](state-mirror.md) : une copie hors ligne quand sa caméra l'est.
 - [Dépannage](troubleshooting.md) : les problèmes déjà rencontrés et leur solution.
 - [Cas testés](tested-setups.md) : les clients et les sources essayés pour de vrai, étape par étape.
+- [Journal des versions](changelog.md) : ce qui change à chaque version, et ce qu'il faut faire en mettant à jour.
 
 ## La référence technique {#reference}
 

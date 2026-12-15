@@ -50,6 +50,7 @@ In every mode, a copy goes dark while its camera is offline, and comes back with
 - [The state mirror](state-mirror.md): a copy offline while its camera is.
 - [Troubleshooting](troubleshooting.md): the problems already met and how they were fixed.
 - [Tested setups](tested-setups.md): the clients and sources actually tried, step by step.
+- [Changelog](changelog.md): what changed in each version, and what to do when you upgrade.
 
 ## The technical reference {#reference}
 
