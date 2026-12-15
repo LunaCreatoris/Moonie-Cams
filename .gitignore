@@ -16,3 +16,5 @@ __pycache__/
 ._*
 .smbdelete*
 DECISIONS.md
+# Agent worktrees
+.worktrees/

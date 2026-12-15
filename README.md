@@ -143,9 +143,11 @@ each webhook message names it (`host`); camera names must still differ between s
 container is `cams-<name>`.
 
 `just check` lints and runs every test, renders the example and validates it with `docker compose config`.
-`just ci` runs `just lint-workflows` (actionlint and ShellCheck on `.github/`) and `just check`, and is the
-merge gate: GitHub Actions runs the same `just ci` on every push to `main` and every pull request, on an arm64
-Linux runner (`.github/workflows/ci.yml`), and a change merges only on a green `just ci`.
+`just changelog-check` checks the guide's changelog pages: the French and English pages have the same sections,
+versions descend, every `vX.Y.Z` tag has its section, and the guide's index states the latest tag.
+`just ci` runs `just lint-workflows` (actionlint and ShellCheck on `.github/`), `just changelog-check` and
+`just check`, and is the merge gate: GitHub Actions runs the same `just ci` on every push to `main` and every pull
+request, on an arm64 Linux runner (`.github/workflows/ci.yml`), and a change merges only on a green `just ci`.
 
 A `vX.Y.Z` tag on `main`, equal to `VERSION` in `app.py`, runs the same gate, then publishes the image of
 `PUBLISHED_IMAGES` in `app.py` (`just images` lists it), `ghcr.io/lunacreatoris/moonie-cams:<VERSION>`, for
