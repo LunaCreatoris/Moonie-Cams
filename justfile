@@ -40,8 +40,9 @@ lint-workflows:
     docker run --rm -v {{quote(justfile_directory())}}:/repo:ro -w /repo {{actionlint_image}}
     docker run --rm -v {{quote(justfile_directory())}}:/repo:ro -w /repo --entrypoint sh {{actionlint_image}} -c "shellcheck .github/scripts/*.sh"
 
-# Check the guide's changelog pages: fr and en agree, versions descend, every vX.Y.Z tag (read on the host) has its section
+# Check the guide's changelog pages: every language agrees, versions descend, every vX.Y.Z tag (read on the host, git checked first) has its section
 changelog-check: tools
+    git --version
     docker run --rm -v {{quote(justfile_directory())}}:/work -w /work -e CHANGELOG_TAGS="$(git tag --list)" {{tools}} python tools/changelog_check.py
 
 # The merge gate, the same on a workstation and on GitHub Actions: the workflows, the changelog, lint, every test, then render and validate the example
