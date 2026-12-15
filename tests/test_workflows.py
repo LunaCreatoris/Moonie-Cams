@@ -200,9 +200,26 @@ def test_the_gate_checks_the_changelog_with_every_tag():
     assert "changelog-check" in ci
     recipe = re.search(r"^changelog-check:.*\n((?:    .*\n)+)", JUSTFILE, re.MULTILINE).group(1).splitlines()
     # git is checked first, so a host without it fails on that line, not with an empty tag list
-    assert recipe[0].strip().lstrip("@") == "git --version"
+    guard = (
+        'git --version >/dev/null 2>&1 || { echo "changelog-check: git is required to read the release tags" >&2;'
+        " exit 2; }"
+    )
+    assert recipe[0].strip().lstrip("@") == guard
     tags = r'    .*-e CHANGELOG_TAGS="\$\(git tag --list\)" .*python tools/changelog_check\.py'
     assert re.fullmatch(tags, recipe[-1])
-    # A shallow checkout has no tag: the check would fail on every dated section
-    checkout = next(step for step in load("ci.yml")["jobs"]["ci"]["steps"] if "checkout" in step.get("uses", ""))
-    assert checkout["with"]["fetch-depth"] == 0
+
+
+def test_every_job_running_the_gate_fetches_the_tags():
+    # A shallow checkout has no tag: the changelog check would fail on every dated section
+    gates = []
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for job_name, job in (load(path.name).get("jobs") or {}).items():
+            steps = job.get("steps") or []
+            if not any(re.search(r"\bjust ci\b", step.get("run", "")) for step in steps):
+                continue
+            gates.append(f"{path.name}:{job_name}")
+            checkouts = [step for step in steps if "actions/checkout" in step.get("uses", "")]
+            assert checkouts, f"{path.name}:{job_name} runs just ci without a checkout"
+            for checkout in checkouts:
+                assert (checkout.get("with") or {}).get("fetch-depth") == 0, f"{path.name}:{job_name}"
+    assert gates, "no workflow job runs just ci"
