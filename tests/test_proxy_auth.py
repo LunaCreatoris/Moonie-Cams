@@ -509,6 +509,21 @@ def test_an_unreadable_or_empty_user_file_stops_the_proxy(monkeypatch, tmp_path,
         onvif_proxy.config_from_env()
 
 
+@pytest.mark.parametrize("key", ["ONVIF_USER_FILE", "ONVIF_PASSWORD_FILE"])
+def test_a_secret_file_that_is_not_utf8_stops_the_proxy_without_echoing_it(monkeypatch, tmp_path, key):
+    # Audit run 3 (F2): the codec's own message names the offending byte, a piece of the secret.
+    bad = tmp_path / "BAD"
+    bad.write_bytes(b"pa\xffss")
+    good = tmp_path / "GOOD"
+    good.write_text("cams", encoding="utf-8")
+    other = "ONVIF_PASSWORD_FILE" if key == "ONVIF_USER_FILE" else "ONVIF_USER_FILE"
+    env(monkeypatch, **{key: str(bad), other: str(good)})
+    with pytest.raises(ValueError) as caught:
+        onvif_proxy.config_from_env()
+    assert str(caught.value) == f"{key} cannot be read"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
 def test_user_and_user_file_together_stop_the_proxy(monkeypatch, tmp_path):
     user = tmp_path / "CAM_SOURCE_USER"
     user.write_text("tapo", encoding="utf-8")

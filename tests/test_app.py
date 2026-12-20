@@ -488,7 +488,7 @@ def test_proxy_service_runs_without_privileges(tmp_path):
     # Only what binding port 80 and reading its secret files need; nothing on disk is writable but a
     # small /tmp for waitress.
     assert proxy["cap_drop"] == ["ALL"]
-    assert proxy["cap_add"] == ["NET_BIND_SERVICE", "DAC_READ_SEARCH"]
+    assert proxy["cap_add"] == ["NET_BIND_SERVICE", "DAC_OVERRIDE"]
     assert proxy["read_only"] is True
     assert proxy["security_opt"] == ["no-new-privileges:true"]
     assert proxy["tmpfs"] == ["/tmp:size=16m"]
@@ -496,7 +496,7 @@ def test_proxy_service_runs_without_privileges(tmp_path):
 
 def test_a_proxy_reading_no_secret_file_keeps_only_port_80(tmp_path):
     # Regression: a deployment's secret files are a host user's, mode 0600, and a proxy with every
-    # capability dropped could not read them. Only a proxy that mounts some gets DAC_READ_SEARCH.
+    # capability dropped could not read them. Only a proxy that mounts some gets DAC_OVERRIDE.
     cam = {**PROXY_CAM, "source": "rtsp://cams:pa$$w0rd@192.0.2.10:554/stream1", "source_sub": None}
     _, compose = render_one(tmp_path, **cam)
     proxy = compose["services"]["cam-cam-onvif"]
@@ -504,6 +504,28 @@ def test_a_proxy_reading_no_secret_file_keeps_only_port_80(tmp_path):
     assert proxy["cap_add"] == ["NET_BIND_SERVICE"]
     _, compose = render_one(tmp_path, output_auth=False, **PROXY_CAM)
     assert compose["services"]["cam-cam-onvif"]["cap_add"] == ["NET_BIND_SERVICE"]
+
+
+def test_no_rendered_service_may_open_files_by_handle(tmp_path):
+    # Audit run 3 (F1): DAC_READ_SEARCH makes Docker's seccomp profile allow open_by_handle_at, which
+    # reads any file of the host filesystem behind a bind-mounted secret. No service may carry it.
+    for cam in (PROXY_CAM, {}):
+        _, compose = render_one(tmp_path, **cam)
+        for name, service in compose["services"].items():
+            assert "DAC_READ_SEARCH" not in service.get("cap_add", []), name
+            assert "SYS_ADMIN" not in service.get("cap_add", []), name
+
+
+def test_one_secret_for_user_and_password_is_mounted_once(tmp_path):
+    # Audit run 3 (F3): the same ${KEY} as user and password must not declare the secret twice.
+    cam = {
+        **PROXY_CAM,
+        "source": "rtsp://${CAM_SOURCE_PASSWORD}:${CAM_SOURCE_PASSWORD}@192.0.2.10:554/stream1",
+        "source_sub": None,
+    }
+    _, compose = render_one(tmp_path, **cam)
+    secrets = compose["services"]["cam-cam-onvif"]["secrets"]
+    assert secrets == [{"source": "cam_source_password", "target": "CAM_SOURCE_PASSWORD"}]
 
 
 def test_the_proxy_check_runs_the_proxy_as_the_rendered_compose_does(tmp_path):
