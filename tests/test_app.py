@@ -1467,6 +1467,33 @@ def test_proxy_mode_outputs_ask_for_the_camera_account(tmp_path):
     assert proxy["secrets"] == [{"source": "cam_source_password", "target": "CAM_SOURCE_PASSWORD"}]
 
 
+def test_proxy_mode_with_a_secret_user_hands_its_file_to_the_proxy(tmp_path):
+    # Regression: the user was written as ${CAM_SOURCE_USER} in the compose environment, which docker
+    # compose interpolates from .env (blank there), so the proxy saw no user and refused to start.
+    cam = {
+        **PROXY_CAM,
+        "source": "rtsp://${CAM_SOURCE_USER}:${CAM_SOURCE_PASSWORD}@192.0.2.10:554/stream1",
+        "source_sub": "rtsp://${CAM_SOURCE_USER}:${CAM_SOURCE_PASSWORD}@192.0.2.10:554/stream2",
+    }
+    _, compose = render_one(tmp_path, **cam)
+    proxy = compose["services"]["cam-cam-onvif"]
+    env = proxy["environment"]
+    assert "ONVIF_USER" not in env
+    assert env["ONVIF_USER_FILE"] == "/run/secrets/CAM_SOURCE_USER"
+    assert env["ONVIF_PASSWORD_FILE"] == "/run/secrets/CAM_SOURCE_PASSWORD"
+    assert "${" not in json.dumps(env)
+    assert {"source": "cam_source_user", "target": "CAM_SOURCE_USER"} in proxy["secrets"]
+    assert {"source": "cam_source_password", "target": "CAM_SOURCE_PASSWORD"} in proxy["secrets"]
+    assert compose["secrets"]["cam_source_user"]["file"].endswith("CAM_SOURCE_USER")
+
+
+def test_proxy_mode_with_a_literal_user_escapes_its_dollar(tmp_path):
+    cam = {**PROXY_CAM, "source": "rtsp://ca$$ms:${CAM_SOURCE_PASSWORD}@192.0.2.10:554/stream1", "source_sub": None}
+    _, compose = render_one(tmp_path, **cam)
+    # docker compose reads $$ as one $
+    assert compose["services"]["cam-cam-onvif"]["environment"]["ONVIF_USER"] == "ca$$$$ms"
+
+
 def test_proxy_mode_with_a_literal_password_hands_it_to_the_proxy(tmp_path):
     cam = {**PROXY_CAM, "source": "rtsp://cams:pa$$w0rd@192.0.2.10:554/stream1", "source_sub": None}
     _, compose = render_one(tmp_path, **cam)

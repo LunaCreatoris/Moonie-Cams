@@ -477,7 +477,7 @@ ENV = {
 
 
 def env(monkeypatch, **values):
-    for key in ("ONVIF_USER", "ONVIF_PASSWORD", "ONVIF_PASSWORD_FILE", "OUTPUT_AUTH"):
+    for key in ("ONVIF_USER", "ONVIF_USER_FILE", "ONVIF_PASSWORD", "ONVIF_PASSWORD_FILE", "OUTPUT_AUTH"):
         monkeypatch.delenv(key, raising=False)
     for key, value in {**ENV, **values}.items():
         monkeypatch.setenv(key, value)
@@ -488,6 +488,33 @@ def test_the_account_comes_from_a_secret_file(monkeypatch, tmp_path):
     secret.write_text("  s3cret\n", encoding="utf-8")
     env(monkeypatch, ONVIF_USER="cams", ONVIF_PASSWORD_FILE=str(secret))
     assert onvif_proxy.config_from_env()["account"] == ("cams", "s3cret")
+
+
+def test_the_user_may_come_from_a_secret_file(monkeypatch, tmp_path):
+    user = tmp_path / "CAM_SOURCE_USER"
+    user.write_text("tapo\n", encoding="utf-8")
+    secret = tmp_path / "CAM_SOURCE_PASSWORD"
+    secret.write_text("s3cret", encoding="utf-8")
+    env(monkeypatch, ONVIF_USER_FILE=str(user), ONVIF_PASSWORD_FILE=str(secret))
+    assert onvif_proxy.config_from_env()["account"] == ("tapo", "s3cret")
+
+
+@pytest.mark.parametrize("content", [None, "\n"])
+def test_an_unreadable_or_empty_user_file_stops_the_proxy(monkeypatch, tmp_path, content):
+    user = tmp_path / "CAM_SOURCE_USER"
+    if content is not None:
+        user.write_text(content, encoding="utf-8")
+    env(monkeypatch, ONVIF_USER_FILE=str(user), ONVIF_PASSWORD="x")
+    with pytest.raises(ValueError, match="ONVIF_USER_FILE"):
+        onvif_proxy.config_from_env()
+
+
+def test_user_and_user_file_together_stop_the_proxy(monkeypatch, tmp_path):
+    user = tmp_path / "CAM_SOURCE_USER"
+    user.write_text("tapo", encoding="utf-8")
+    env(monkeypatch, ONVIF_USER="cams", ONVIF_USER_FILE=str(user), ONVIF_PASSWORD="x")
+    with pytest.raises(ValueError, match="not both"):
+        onvif_proxy.config_from_env()
 
 
 def test_the_account_may_be_given_inline(monkeypatch):
