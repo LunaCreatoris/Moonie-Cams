@@ -510,7 +510,8 @@ def proxy_account_env(cam: dict) -> tuple[dict, list[str]]:
     ref = SECRET_RE.fullmatch(password)
     if ref:
         env["ONVIF_PASSWORD_FILE"] = f"/run/secrets/{ref.group(1)}"
-        keys.append(ref.group(1))
+        if ref.group(1) not in keys:
+            keys.append(ref.group(1))
     else:
         env["ONVIF_PASSWORD"] = password.replace("$", "$$")
     return env, keys
@@ -657,9 +658,11 @@ def proxy_service(cam: dict) -> dict:
     if keys:
         service["secrets"] = [{"source": key.lower(), "target": key} for key in keys]
         # A deployment's secret files belong to a host user, mode 0600: with every capability
-        # dropped, the proxy's root cannot read them. DAC_READ_SEARCH lets it read past file modes
-        # and nothing more, in a read-only container that holds only its own files and these.
-        service["cap_add"] = [*PROXY_HARDENING["cap_add"], "DAC_READ_SEARCH"]
+        # dropped, the proxy's root cannot read them. DAC_OVERRIDE lets it pass file modes; its
+        # write side finds nothing to write, the root and the secrets being read-only and /tmp a
+        # tmpfs. Never DAC_READ_SEARCH: Docker's seccomp profile then allows open_by_handle_at,
+        # which reads any file of the host filesystem behind a bind-mounted secret.
+        service["cap_add"] = [*PROXY_HARDENING["cap_add"], "DAC_OVERRIDE"]
     return service
 
 

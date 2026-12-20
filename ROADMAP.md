@@ -4,6 +4,8 @@ What is deferred, and why. Each item says what it is and the reason it waits, wa
 
 ## Planned
 
+- **Drop the proxy's DAC_OVERRIDE once the account is read.** The proxy only needs it to open its secret files at
+  start; a capset call (through ctypes) before serving would leave it with NET_BIND_SERVICE alone.
 - **Tapo `Renew` answered with 400 through the proxy.** Find out whether it is a Tapo quirk or the rewritten
   `wsa:To`: compare with UniFi Protect talking to a Tapo directly. PullPoint events still work meanwhile.
 

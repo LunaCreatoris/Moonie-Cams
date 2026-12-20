@@ -1490,7 +1490,8 @@ def account_from_env() -> tuple[str, str] | None:
         try:
             with open(os.environ["ONVIF_USER_FILE"], encoding="utf-8") as file:
                 user = file.read().strip()
-        except OSError:
+        # A file that is not UTF-8 too: the codec's message would quote a byte of the secret
+        except (OSError, UnicodeDecodeError):
             raise ValueError("ONVIF_USER_FILE cannot be read") from None
         if not user:
             raise ValueError("ONVIF_USER_FILE is empty")
@@ -1502,7 +1503,8 @@ def account_from_env() -> tuple[str, str] | None:
         try:
             with open(os.environ["ONVIF_PASSWORD_FILE"], encoding="utf-8") as file:
                 password = file.read().strip()
-        except OSError:
+        # A file that is not UTF-8 too: the codec's message would quote a byte of the secret
+        except (OSError, UnicodeDecodeError):
             raise ValueError("ONVIF_PASSWORD_FILE cannot be read") from None
         if not password:
             raise ValueError("ONVIF_PASSWORD_FILE is empty")
