@@ -46,7 +46,7 @@ A step-by-step guide, from the first camera to adding it to an ONVIF client, is 
 ## Install
 
 One image holds everything, published for linux/amd64 and linux/arm64 on GitHub's registry
-(`ghcr.io/lunacreatoris/moonie-cams:2.1.0`: go2rtc, the ONVIF proxy, the sentinel and the renderer, see "One image,
+(`ghcr.io/lunacreatoris/moonie-cams:2.1.1`: go2rtc, the ONVIF proxy, the sentinel and the renderer, see "One image,
 one role per container"), and the rendered compose file names it:
 
 ```sh
@@ -822,7 +822,7 @@ fails the build; a new patch is just a new file there), runs the patched package
 failing test fails the build), builds it with the pinned official Go image, and copies the
 binary into the image, over the pinned upstream go2rtc image's files (ffmpeg and the rest unchanged).
 `app.py render` copies the image's sources to `generated/image/`, next to the compose file, which pulls
-`ghcr.io/lunacreatoris/moonie-cams:2.1.0`, or builds it under that name when it cannot be pulled. The licence and
+`ghcr.io/lunacreatoris/moonie-cams:2.1.1`, or builds it under that name when it cannot be pulled. The licence and
 what the patches change are in `go2rtc/NOTICE`.
 
 `just image` builds the image (`just image linux/amd64` for an x86_64 host); `just onvif-check`
@@ -873,7 +873,7 @@ GetSystemDateAndTime, GetCapabilities and GetServices stay open; loopback needs 
 
 ## Upgrade: 2.0 to 2.1 (one image)
 
-2.1.0 publishes one image, `ghcr.io/lunacreatoris/moonie-cams:2.1.0`, in place of the five of 2.0.0
+2.1.0 publishes one image, `ghcr.io/lunacreatoris/moonie-cams`, in place of the five of 2.0.0
 (`moonie-cams-go2rtc`, `-onvif-proxy`, `-sentinel`, `-webhook`, `-tools`), and the sentinels post to the webhook
 themselves. The copies, their addresses, ports, capabilities and checks are unchanged, and so is `cameras.yaml`.
 

@@ -8,9 +8,9 @@ Chaque version liste ce qui change pour vous, la plus récente en premier. Avant
 **changements incompatibles** de chaque version entre la vôtre et la nouvelle : chacun dit ce qu'il faut faire. Les
 étapes de la mise à jour elles-mêmes sont dans [Mettre à jour](getting-started.md#update).
 
-## Pas encore publié {#unreleased}
+## 2.1.1 - 2026-12-20 {#v2-1-1}
 
-### Corrections {#unreleased-fixed}
+### Corrections {#v2-1-1-fixed}
 
 - En mode proxy, une caméra dont l'utilisateur du compte est rangé dans `secrets/` (`${NOM_SOURCE_USER}` dans
   `source`) démarre à nouveau : son proxy ONVIF recevait un utilisateur vide et s'arrêtait aussitôt. Générez à

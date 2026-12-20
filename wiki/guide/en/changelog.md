@@ -8,9 +8,9 @@ Each version lists what changes for you, newest first. Read the **Breaking** lin
 the new one before you upgrade: each one says what to do. The upgrade steps themselves are in
 [Update](getting-started.md#update).
 
-## Unreleased {#unreleased}
+## 2.1.1 - 2026-12-20 {#v2-1-1}
 
-### Fixed {#unreleased-fixed}
+### Fixed {#v2-1-1-fixed}
 
 - In proxy mode, a camera whose account user is kept in `secrets/` (`${NAME_SOURCE_USER}` in `source`) starts
   again: its ONVIF proxy used to receive a blank user and stopped at once. Render again, then run `up -d`.

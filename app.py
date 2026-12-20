@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 import yaml
 
 # This release of Moonie-Cams; a vX.Y.Z tag publishes it (.github/workflows/release.yml) and must match it.
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 # Where the image is published, for linux/amd64 and linux/arm64.
 REGISTRY = "ghcr.io/lunacreatoris"
 # The one image of Moonie-Cams, built by the Dockerfile at the root and tagged with the release (a published tag is
