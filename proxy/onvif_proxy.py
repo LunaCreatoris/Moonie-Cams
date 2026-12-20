@@ -1475,17 +1475,29 @@ def config_from_env() -> dict:
 
 
 def account_from_env() -> tuple[str, str] | None:
-    """The camera account every call must carry: ONVIF_USER, with ONVIF_PASSWORD_FILE (a secret
-    file, trimmed as go2rtc trims it) or ONVIF_PASSWORD. None only with OUTPUT_AUTH=off: a proxy
-    with no account and no explicit opt-out refuses to start (fail closed)."""
+    """The camera account every call must carry: ONVIF_USER or ONVIF_USER_FILE, with
+    ONVIF_PASSWORD_FILE or ONVIF_PASSWORD (each file a secret, trimmed as go2rtc trims it).
+    None only with OUTPUT_AUTH=off: a proxy with no account and no explicit opt-out refuses to
+    start (fail closed)."""
     output_auth = os.environ.get("OUTPUT_AUTH", "on")
     if output_auth not in ("on", "off"):
         raise ValueError("OUTPUT_AUTH must be on or off")
     if output_auth == "off":
         return None
-    user = os.environ.get("ONVIF_USER", "")
-    if not user:
-        raise ValueError("ONVIF_USER is required (or OUTPUT_AUTH=off)")
+    if "ONVIF_USER_FILE" in os.environ:
+        if os.environ.get("ONVIF_USER"):
+            raise ValueError("give ONVIF_USER or ONVIF_USER_FILE, not both")
+        try:
+            with open(os.environ["ONVIF_USER_FILE"], encoding="utf-8") as file:
+                user = file.read().strip()
+        except OSError:
+            raise ValueError("ONVIF_USER_FILE cannot be read") from None
+        if not user:
+            raise ValueError("ONVIF_USER_FILE is empty")
+    else:
+        user = os.environ.get("ONVIF_USER", "")
+        if not user:
+            raise ValueError("ONVIF_USER is required (or OUTPUT_AUTH=off)")
     if "ONVIF_PASSWORD_FILE" in os.environ:
         try:
             with open(os.environ["ONVIF_PASSWORD_FILE"], encoding="utf-8") as file:

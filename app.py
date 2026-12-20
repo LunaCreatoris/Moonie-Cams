@@ -491,16 +491,29 @@ def proxy_account_env(cam: dict) -> tuple[dict, list[str]]:
     """The proxy's ONVIF_* account settings and the secret keys it mounts.
 
     The proxy checks each call's credentials against the camera account itself before relaying
-    it, so a lenient camera never answers a client without them. A ${KEY} password is read from
-    its secret file; a literal one (discouraged) is passed in the environment, $ written $$.
+    it, so a lenient camera never answers a client without them. A ${KEY} user or password is read
+    from its secret file; a literal one (discouraged for the password) is passed in the environment,
+    $ written $$.
     """
     if not output_auth(cam):
         return {"OUTPUT_AUTH": "off"}, []
     username, password = rtsp_account(cam)
+    env, keys = {}, []
+    # A ${KEY} value never goes in the environment as such: docker compose would interpolate it
+    # from .env (blank there), so each one is handed over as its secret file instead.
+    user_ref = SECRET_RE.fullmatch(username)
+    if user_ref:
+        env["ONVIF_USER_FILE"] = f"/run/secrets/{user_ref.group(1)}"
+        keys.append(user_ref.group(1))
+    else:
+        env["ONVIF_USER"] = username.replace("$", "$$")
     ref = SECRET_RE.fullmatch(password)
     if ref:
-        return {"ONVIF_USER": username, "ONVIF_PASSWORD_FILE": f"/run/secrets/{ref.group(1)}"}, [ref.group(1)]
-    return {"ONVIF_USER": username, "ONVIF_PASSWORD": password.replace("$", "$$")}, []
+        env["ONVIF_PASSWORD_FILE"] = f"/run/secrets/{ref.group(1)}"
+        keys.append(ref.group(1))
+    else:
+        env["ONVIF_PASSWORD"] = password.replace("$", "$$")
+    return env, keys
 
 
 def go2rtc_config(cam: dict) -> dict:
@@ -643,6 +656,10 @@ def proxy_service(cam: dict) -> dict:
     }
     if keys:
         service["secrets"] = [{"source": key.lower(), "target": key} for key in keys]
+        # A deployment's secret files belong to a host user, mode 0600: with every capability
+        # dropped, the proxy's root cannot read them. DAC_READ_SEARCH lets it read past file modes
+        # and nothing more, in a read-only container that holds only its own files and these.
+        service["cap_add"] = [*PROXY_HARDENING["cap_add"], "DAC_READ_SEARCH"]
     return service
 
 
