@@ -17,16 +17,34 @@ services:
     restart: unless-stopped
     command: ["python", "/check/fake_go2rtc.py"]
 
+  secrets:
+    # Writes the account files as a deployment holds them: a host user's files (uid 1000), mode 0600,
+    # which a proxy with every capability dropped cannot read
+    <<: *python
+    command:
+      - sh
+      - -c
+      - >-
+        printf cams > /secrets/CAM_SOURCE_USER && printf netns-check > /secrets/CAM_SOURCE_PASSWORD &&
+        chown 1000:1000 /secrets/CAM_SOURCE_USER /secrets/CAM_SOURCE_PASSWORD &&
+        chmod 0600 /secrets/CAM_SOURCE_USER /secrets/CAM_SOURCE_PASSWORD
+    volumes:
+      - secrets:/secrets
+
   cam-onvif:
     # The image `just image` builds, in its proxy role, as the rendered compose runs it (app.py proxy_service)
     image: ${CAMS_IMAGE:?set by just proxy-check}
     command: [onvif-proxy]
     restart: unless-stopped
     network_mode: service:cam
-    depends_on: [cam]
+    depends_on:
+      cam:
+        condition: service_started
+      secrets:
+        condition: service_completed_successfully
     # Same hardening as the rendered compose (app.py proxy_service): this check proves it runs so
     cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
+    cap_add: [NET_BIND_SERVICE, DAC_READ_SEARCH]
     read_only: true
     security_opt: ["no-new-privileges:true"]
     tmpfs: ["/tmp:size=16m"]
@@ -39,11 +57,17 @@ services:
       RTSP_PORT: "554"
       SNAPSHOT_PORT: "1984"
       HTTP_PORTS: "80 2020"
-      # The camera account the proxy checks every call against (a test value, not a secret)
-      ONVIF_USER: cams
-      ONVIF_PASSWORD: netns-check
+      # The camera account the proxy checks every call against (test values, not secrets), read
+      # from files as a rendered proxy reads them: owned by another user, mode 0600
+      ONVIF_USER_FILE: /run/secrets/CAM_SOURCE_USER
+      ONVIF_PASSWORD_FILE: /run/secrets/CAM_SOURCE_PASSWORD
+    volumes:
+      - secrets:/run/secrets:ro
 
   probe:
     <<: *python
     profiles: [probe]
     command: ["python", "/check/probe.py"]
+
+volumes:
+  secrets:

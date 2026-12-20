@@ -656,6 +656,10 @@ def proxy_service(cam: dict) -> dict:
     }
     if keys:
         service["secrets"] = [{"source": key.lower(), "target": key} for key in keys]
+        # A deployment's secret files belong to a host user, mode 0600: with every capability
+        # dropped, the proxy's root cannot read them. DAC_READ_SEARCH lets it read past file modes
+        # and nothing more, in a read-only container that holds only its own files and these.
+        service["cap_add"] = [*PROXY_HARDENING["cap_add"], "DAC_READ_SEARCH"]
     return service
 
 

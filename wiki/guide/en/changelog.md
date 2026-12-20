@@ -14,6 +14,8 @@ the new one before you upgrade: each one says what to do. The upgrade steps them
 
 - In proxy mode, a camera whose account user is kept in `secrets/` (`${NAME_SOURCE_USER}` in `source`) starts
   again: its ONVIF proxy used to receive a blank user and stopped at once. Render again, then run `up -d`.
+- In proxy mode, the ONVIF proxy reads its secret files when they are mode 0600 and belong to another user, as
+  the guide advises; it used to stop with `cannot be read`. Render again, then run `up -d`.
 
 ## 2.1.0 - 2026-12-11 {#v2-1-0}
 

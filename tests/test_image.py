@@ -160,10 +160,12 @@ def as_2_1_0(compose: dict, posts: bool) -> dict:
     """2.0.0's stack with 2.1.0's only other changes: the webhook service, the state volume and the webhook network
     are gone, the sentinels write no state file, and with a URL each sentinel carries the webhook's settings and
     token itself, plus the opt-in for a token over http:// and the SETUID and SETGID its sender drops to nobody
-    with."""
+    with. Since then, a proxy that reads secret files may read them past their mode (DAC_READ_SEARCH)."""
     hook = compose["services"].get("cams-webhook")
     services = {name: dict(service) for name, service in compose["services"].items() if name != "cams-webhook"}
     for name, service in services.items():
+        if name.endswith("-onvif") and "secrets" in service:
+            service["cap_add"] = [*service["cap_add"], "DAC_READ_SEARCH"]
         if name.endswith("-mirror"):
             service["environment"] = {k: v for k, v in service["environment"].items() if k != "STATE_DIR"}
             service.pop("volumes")
