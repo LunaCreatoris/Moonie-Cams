@@ -8,9 +8,9 @@ Chaque version liste ce qui change pour vous, la plus récente en premier. Avant
 **changements incompatibles** de chaque version entre la vôtre et la nouvelle : chacun dit ce qu'il faut faire. Les
 étapes de la mise à jour elles-mêmes sont dans [Mettre à jour](getting-started.md#update).
 
-## Pas encore publié {#unreleased}
+## 2.1.2 - 2026-12-21 {#v2-1-2}
 
-### Corrections {#unreleased-fixed}
+### Corrections {#v2-1-2-fixed}
 
 - Mise à jour de sécurité de la compilation de go2rtc : il est désormais compilé avec Go 1.26.12, qui corrige des
   failles dans le code utilisé par son API web.

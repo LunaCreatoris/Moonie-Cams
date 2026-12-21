@@ -20,7 +20,7 @@ order: 1
 - **Avec just** : les mêmes étapes, en recettes. Voir [Avec just](#render-and-start).
 
 Les deux lisent les mêmes fichiers (`.env`, `cameras.yaml`, `secrets/`) et génèrent le même dossier, `generated/`.
-Tout tient dans une seule image, publiée sur le registre de GitHub (`ghcr.io/lunacreatoris/moonie-cams:2.1.1`), et le
+Tout tient dans une seule image, publiée sur le registre de GitHub (`ghcr.io/lunacreatoris/moonie-cams:2.1.2`), et le
 fichier compose généré désigne celle de cette version : Docker Compose la récupère, et ne la construit à partir des
 sources copiées dans `generated/image/` que s'il ne peut pas la récupérer (go2rtc modifié prend alors quelques
 minutes).

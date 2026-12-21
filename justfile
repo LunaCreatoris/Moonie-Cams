@@ -7,7 +7,7 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 tools := "moonie-cams-test"
 # The image every rendered service runs, built locally under its published name. Keep in step with IMAGE in app.py
 # (a test checks it). The checks' compose files read it as CAMS_IMAGE.
-image := "ghcr.io/lunacreatoris/moonie-cams:2.1.1"
+image := "ghcr.io/lunacreatoris/moonie-cams:2.1.2"
 export CAMS_IMAGE := image
 # The linter of the GitHub Actions workflows, pinned by tag and digest; its image ships ShellCheck too
 actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"

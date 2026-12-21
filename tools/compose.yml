@@ -12,7 +12,7 @@ services:
     # with its own app.py, so the stack names the very image that rendered it. Built from the Dockerfile at the
     # repository root, as `just image` builds it, when it cannot be pulled
     build: ..
-    image: ghcr.io/lunacreatoris/moonie-cams:2.1.1
+    image: ghcr.io/lunacreatoris/moonie-cams:2.1.2
     volumes:
       - ..:/work
     working_dir: /work

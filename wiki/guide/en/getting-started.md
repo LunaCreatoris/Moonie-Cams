@@ -20,7 +20,7 @@ order: 1
 - **With just**: the same steps as recipes. See [With just](#render-and-start).
 
 Both read the same files (`.env`, `cameras.yaml`, `secrets/`) and render the same folder, `generated/`. Everything is in one
-image, published on GitHub's registry (`ghcr.io/lunacreatoris/moonie-cams:2.1.1`), and the rendered compose file names
+image, published on GitHub's registry (`ghcr.io/lunacreatoris/moonie-cams:2.1.2`), and the rendered compose file names
 the one of this version: Docker Compose pulls it, and builds it from the sources copied to `generated/image/` only when
 it cannot be pulled (the patched go2rtc then takes a few minutes).
 

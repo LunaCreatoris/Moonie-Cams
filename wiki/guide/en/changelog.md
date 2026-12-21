@@ -8,9 +8,9 @@ Each version lists what changes for you, newest first. Read the **Breaking** lin
 the new one before you upgrade: each one says what to do. The upgrade steps themselves are in
 [Update](getting-started.md#update).
 
-## Unreleased {#unreleased}
+## 2.1.2 - 2026-12-21 {#v2-1-2}
 
-### Fixed {#unreleased-fixed}
+### Fixed {#v2-1-2-fixed}
 
 - Security update of go2rtc's build: it is now compiled with Go 1.26.12, which fixes flaws in the code behind its web
   API.
