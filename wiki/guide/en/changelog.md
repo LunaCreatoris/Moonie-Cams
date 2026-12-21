@@ -8,6 +8,16 @@ Each version lists what changes for you, newest first. Read the **Breaking** lin
 the new one before you upgrade: each one says what to do. The upgrade steps themselves are in
 [Update](getting-started.md#update).
 
+## Unreleased {#unreleased}
+
+### Fixed {#unreleased-fixed}
+
+- Security update of go2rtc's build: it is now compiled with Go 1.26.12, which fixes flaws in the code behind its web
+  API.
+- Security update of the ONVIF proxy's HTTP library (urllib3 2.8.1): a compromised camera can no longer exhaust the
+  proxy's memory or block it with a crafted answer.
+- Security update of the YAML library that reads `cameras.yaml` (PyYAML 6.0.5).
+
 ## 2.1.1 - 2026-12-20 {#v2-1-1}
 
 ### Fixed {#v2-1-1-fixed}
